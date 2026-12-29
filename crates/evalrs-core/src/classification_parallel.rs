@@ -12,6 +12,9 @@ const CLASS_BYTES_PER_CHUNK: usize = 3 * size_of::<u64>();
 pub(super) fn execution(samples: usize, classes: usize) -> Option<(&'static ThreadPool, usize)> {
     static MIN_SAMPLES: OnceLock<Option<usize>> = OnceLock::new();
 
+    if !crate::parallel::is_owner_process() {
+        return None;
+    }
     let minimum =
         *MIN_SAMPLES.get_or_init(|| crate::parallel::minimum("EVALRS_PARALLEL_MIN_SAMPLES"));
     if samples < minimum? {

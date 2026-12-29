@@ -27,7 +27,7 @@ impl MultilabelStats {
         references: usize,
     ) -> Option<Execution<'static>> {
         static CONFIG: OnceLock<(Option<usize>, Reduction, bool, bool)> = OnceLock::new();
-        if rows != references {
+        if rows != references || !crate::parallel::is_owner_process() {
             return None;
         }
         let &(minimum, reduction, balance_active, diagnostics) = CONFIG.get_or_init(|| {
