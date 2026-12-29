@@ -1,6 +1,8 @@
 import inspect
 from pathlib import Path
 import re
+import sys
+import sysconfig
 
 import numpy as np
 import pytest
@@ -13,6 +15,13 @@ _CONSTRUCTOR_SIGNATURE = "(metrics, *, num_classes)"
 _SPARSE_ARGUMENTS = (
     "prediction_indices, prediction_offsets, reference_indices, reference_offsets"
 )
+_FREE_THREADED = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
+_NUMPY_SUPPORTED = sys.implementation.name == "cpython" and not _FREE_THREADED
+_README = Path(__file__).resolve().parents[1] / "README.md"
+_README_EXAMPLES = re.findall(
+    r"^```python\n(.*?)^```$", _README.read_text(encoding="utf-8"), re.M | re.S
+)
+assert _README_EXAMPLES
 
 
 @pytest.mark.parametrize(
@@ -43,8 +52,8 @@ def test_public_signature_and_docstring(name, signature):
 def test_public_errors_explain_invalid_inputs():
     with pytest.raises(ValueError, match=r"predictions\[0\].*class ID"):
         evalrs.evaluate(
-            predictions=np.array([2], dtype=np.int32),
-            references=np.array([0], dtype=np.int64),
+            predictions=[2],
+            references=(0,),
             metrics=("accuracy",),
             num_classes=2,
         )
@@ -66,9 +75,28 @@ def test_public_errors_explain_invalid_inputs():
         )
 
 
-def test_readme_python_examples():
-    readme = Path(__file__).resolve().parents[1] / "README.md"
-    examples = re.findall(r"^```python\n(.*?)^```$", readme.read_text(encoding="utf-8"), re.M | re.S)
-    assert examples
-    for example in examples:
-        exec(compile(example, str(readme), "exec"), {})
+@pytest.mark.skipif(not _FREE_THREADED, reason="requires a free-threaded CPython build")
+def test_free_threaded_classification_rejects_arrays_and_accepts_sequences():
+    array = np.array([0, 1], dtype=np.int32)
+    sequences = [0, 0]
+    metrics = ["accuracy"]
+    evaluator = evalrs.Evaluator(metrics, num_classes=2)
+    for predictions, references in [(array, sequences), (sequences, array)]:
+        with pytest.raises(TypeError, match="require a standard GIL-enabled CPython build"):
+            evalrs.evaluate(predictions, references, metrics, num_classes=2)
+        with pytest.raises(TypeError, match="require a standard GIL-enabled CPython build"):
+            evaluator.update(predictions, references)
+
+    assert evaluator.compute() == {"accuracy": 0.0}
+    evaluator.update((0, 1), sequences)
+    assert evaluator.compute() == evalrs.evaluate((0, 1), sequences, metrics, num_classes=2) == {
+        "accuracy": 0.5
+    }
+
+
+@pytest.mark.parametrize("index", range(len(_README_EXAMPLES)), ids=lambda index: f"example-{index + 1}")
+def test_readme_python_examples(index):
+    example = _README_EXAMPLES[index]
+    if "import numpy" in example and not _NUMPY_SUPPORTED:
+        pytest.skip("this example requires the standard CPython NumPy adapter")
+    exec(compile(example, str(_README), "exec"), {})

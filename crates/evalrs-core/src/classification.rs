@@ -189,7 +189,10 @@ impl ClassSums {
         let weighted_f1 = needs(Metric::F1Weighted);
         let mcc = needs(Metric::Mcc);
         let kappa = needs(Metric::CohenKappa);
-        let total = stats.total();
+        let agreement = mcc || kappa;
+        let mut marginal_product = 0u128;
+        let mut reference_squares = 0u128;
+        let mut prediction_squares = 0u128;
         let mut sums = Self::default();
 
         for ((&reference, &prediction), &true_positive) in stats
@@ -232,23 +235,34 @@ impl ClassSums {
                 }
             }
 
-            // Form complements before conversion to preserve rare observations at
-            // totals above the range of consecutive f64 integers.
-            if mcc || kappa {
-                // The sum of the per-class TP*TN - FP*FN determinants equals
-                // correct*total - sum(prediction_count*reference_count).
-                let false_positive = prediction - true_positive;
-                let false_negative = reference - true_positive;
-                let true_negative = total - reference - false_positive;
-                sums.covariance += true_positive_count * true_negative as f64
-                    - false_positive as f64 * false_negative as f64;
+            if agreement {
+                marginal_product += u128::from(reference) * u128::from(prediction);
             }
             if mcc {
-                sums.reference_variance += reference_count * (total - reference) as f64;
-                sums.prediction_variance += prediction_count * (total - prediction) as f64;
+                reference_squares += u128::from(reference) * u128::from(reference);
+                prediction_squares += u128::from(prediction) * u128::from(prediction);
+            }
+        }
+
+        if agreement {
+            // Both margins sum to n. Each marginal sum of squares and the
+            // sum of cross-products are at most n², which fits in u128.
+            let total = u128::from(stats.total());
+            let total_squared = total * total;
+            let observed_agreement = u128::from(stats.correct()) * total;
+            let magnitude = observed_agreement.abs_diff(marginal_product) as f64;
+            sums.covariance = if observed_agreement < marginal_product {
+                -magnitude
+            } else {
+                magnitude
+            };
+            if mcc {
+                // Convert separately so their product need not fit in u128.
+                sums.reference_variance = (total_squared - reference_squares) as f64;
+                sums.prediction_variance = (total_squared - prediction_squares) as f64;
             }
             if kappa {
-                sums.expected_disagreement += reference_count * (total - prediction) as f64;
+                sums.expected_disagreement = (total_squared - marginal_product) as f64;
             }
         }
         sums
@@ -286,6 +300,42 @@ mod tests {
             (actual - expected).abs() <= 1e-12,
             "expected {expected}, got {actual}",
         );
+    }
+
+    #[test]
+    fn near_chance_agreement_keeps_both_signs_after_large_merges() {
+        let plans = [
+            ClassificationPlan::new(&["mcc"]).unwrap(),
+            ClassificationPlan::new(&["cohen_kappa"]).unwrap(),
+            ClassificationPlan::new(&["mcc", "cohen_kappa"]).unwrap(),
+        ];
+        let mut balanced = ClassificationStats::new(2).unwrap();
+        balanced.update(&[0, 0, 1, 1], &[0, 1, 0, 1]).unwrap();
+        for exponent in [30, 61] {
+            // Make q - 1 copies of each cell, then perturb the four counts.
+            let q = 1u128 << exponent;
+            let mut base = ClassificationStats::new(2).unwrap();
+            for _ in 0..exponent {
+                let mut next = ClassificationStats::new(2).unwrap();
+                next.merge(&base).unwrap();
+                next.merge(&base).unwrap();
+                next.merge(&balanced).unwrap();
+                base = next;
+            }
+            for (predictions, references, expected) in [
+                ([0, 0, 0, 1], [0, 1, 1, 1], 2.0 / (8 * q * q + 2) as f64),
+                ([0, 1, 1, 1], [1, 0, 1, 1], -2.0 / (8 * q * q - 2) as f64),
+            ] {
+                let mut stats = ClassificationStats::new(2).unwrap();
+                stats.merge(&base).unwrap();
+                stats.update(&predictions, &references).unwrap();
+                for plan in &plans {
+                    for (_, actual) in plan.compute(&stats) {
+                        assert_close(actual / expected, 1.0);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

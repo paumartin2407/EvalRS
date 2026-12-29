@@ -45,6 +45,11 @@ def _assert_parity(predictions, references):
     assert tuple(match_scores) == match_metrics
     assert match_scores == {name: one_shot[name] for name in match_metrics}
 
+    for metrics in [(name,) for name in METRICS] + [("cohen_kappa", "accuracy", "mcc")]:
+        scores = evalrs.evaluate(predictions, references, metrics, num_classes=3)
+        assert tuple(scores) == metrics
+        assert scores == {name: one_shot[name] for name in metrics}
+
     evaluator = evalrs.Evaluator(metrics=METRICS, num_classes=3)
     evaluator.update(predictions=predictions[:2], references=references[:2])
     evaluator.update(predictions=predictions[2:], references=references[2:])

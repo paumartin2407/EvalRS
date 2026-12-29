@@ -55,6 +55,8 @@ For weighted recall, each positive reference support cancels its own per-class d
 
 Undefined MCC and kappa are both `0.0` in EvalRS. MCC is undefined when either marginal has zero variance, as happens with a constant prediction or reference. Kappa is undefined when the expected agreement is one, as happens when both inputs contain only the same class. Scikit-learn may return `NaN` for that kappa. EvalRS also applies its own zero convention to empty datasets. For nonempty multiclass comparisons, pass the observed label set to scikit-learn's macro and weighted metrics with `zero_division=0`, use its unadjusted balanced accuracy, and pass references as `y_true` and predictions as `y_pred`.
 
+MCC and kappa share the numerator `c n − Σ_i p_i r_i`. For kappa, multiplying the numerator and denominator of `(a − e) / (1 − e)` by `n²` gives the denominator `n² − Σ_i p_i r_i`. Both marginal vectors are nonnegative and sum to `n`, so their dot product and each sum of squares are at most `n²`. With a checked 64-bit sample count, these intermediate values fit in 128-bit unsigned integers. EvalRS performs the subtractions in integer arithmetic before converting to floating point, preserving the sign of a small agreement numerator after large shard merges. MCC converts the two denominator factors separately before multiplying them in floating point.
+
 ## Sparse multilabel metrics
 
 For each paired row `j`, let `P_j` and `R_j` be the predicted and reference sets. Define `a_j = |P_j|`, `b_j = |R_j|`, and `h_j = |P_j ∩ R_j|`. The union size is `a_j + b_j − h_j` and the symmetric difference size is `a_j + b_j − 2 h_j`. Let `n` be the number of row pairs and `K = num_classes`. For class `i`, `p_i` and `r_i` count rows containing that class on the respective sides, and `t_i` counts rows containing it on both sides.
@@ -93,11 +95,11 @@ Metrics are derived from merged counts. Multilabel sample-level Jaccard and F1 a
 
 ## Reference compatibility check
 
-Rebuild the extension before running the seeded multiclass checks against scikit-learn.
+Rebuild the extension before running the seeded multiclass and sparse multilabel checks against scikit-learn.
 
 ```sh
 uv run --no-sync maturin develop --locked
-uv run --with scikit-learn -- pytest tests/compatibility/test_classification_sklearn.py
+uv run --with scikit-learn -- pytest tests/compatibility
 ```
 
 scikit-learn is an optional test dependency. The default suite skips the compatibility module when scikit-learn is absent.
