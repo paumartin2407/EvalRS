@@ -1,0 +1,11 @@
+/.dev-tools/
+/.venv/
+/dist/
+/target/
+__pycache__/
+*.py[cod]
+*.so
+*.pyd
+.pytest_cache/
+/tasks/
+EvalRS*.md
