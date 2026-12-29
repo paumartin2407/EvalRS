@@ -28,11 +28,12 @@ def summarize(directory):
     groups = defaultdict(list)
     for row in raw:
         case = json.dumps(row["scenario"], sort_keys=True)
-        key = (row["phase"], row["boundary"], case, row["seed"], row["jobs"], tuple(row["cpus"]), row["threads"])
+        key = (row["phase"], row["boundary"], case, row["seed"], row["jobs"], tuple(row["cpus"]),
+               row.get("campaign", ""), row.get("dataset_id", ""), row["threads"])
         groups[key].append(row)
     summaries = {}
     for key, rows in groups.items():
-        phase, boundary, case, seed, jobs, cpus, threads = key
+        phase, boundary, case, seed, jobs, cpus, campaign, dataset_id, threads = key
         case = json.loads(case)
         workload = case.pop("workload")
         trials = [r["result"] for r in rows]
@@ -49,11 +50,15 @@ def summarize(directory):
         stage_fields = ("chunks", "worker_setup_sum_ns", "worker_count_sum_ns", "reduction_wall_ns")
         summaries[key] = dict(
             phase=phase, boundary=boundary, **workload, **case, seed=seed, jobs=jobs, cpus=",".join(map(str, cpus)),
+            campaign=campaign, dataset_id=dataset_id,
             threads=threads, process_trials=len(trials), cold_ms=ms(median(cold)),
             cold_min_ms=ms(min(cold)), cold_max_ms=ms(max(cold)), warm_ms=ms(median(warm)),
             warm_min_ms=ms(min(warm) if warm else None), warm_max_ms=ms(max(warm) if warm else None),
-            cold_update_ms=ms(median([j["cold_update_ns"] for j in jobs_runs if "cold_update_ns" in j])),
-            warm_update_ms=ms(median([median(j["warm_update_ns"]) for j in jobs_runs if j.get("warm_update_ns")])),
+            cold_update_ms=ms(median([j["cold_update_ns"] for j in jobs_runs if j.get("cold_update_ns") is not None])),
+            warm_update_ms=ms(median([
+                median([value for value in j["warm_update_ns"] if value is not None])
+                for j in jobs_runs if any(value is not None for value in j.get("warm_update_ns", []))
+            ])),
             import_evalrs_ms=ms(median([j["evalrs_import_ns"] for j in jobs_runs if "evalrs_import_ns" in j])),
             import_numpy_ms=ms(median([j["numpy_import_ns"] for j in jobs_runs if "numpy_import_ns" in j])),
             preparation_ms=ms(median([j["preparation_ns"] for j in jobs_runs if "preparation_ns" in j])),

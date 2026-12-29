@@ -26,8 +26,8 @@ const USAGE: &str = "cargo bench -p evalrs-core --bench classification --locked 
   --warmups N              Untimed repetitions (default 2)
   --seed N                 Unsigned random seed (default 42)
   --distribution NAME      uniform or imbalanced (default uniform)
-  --profile NAME           one, macro, all or cached (default all)
-  --workflow NAME          all, one-shot, streaming, shard-merge or isolated (default all)
+  --profile NAME           one, weighted-recall, macro, all or cached (default all)
+  --workflow NAME          all, one-shot, accumulator, streaming, shard-merge or isolated (default all)
   --acceleration X         Hypothetical counting acceleration (default 4)
 ";
 
@@ -94,15 +94,19 @@ impl Options {
         if !matches!(options.distribution.as_str(), "uniform" | "imbalanced") {
             return Err("distribution must be uniform or imbalanced".into());
         }
-        if !matches!(options.profile.as_str(), "one" | "macro" | "all" | "cached") {
-            return Err("profile must be one, macro, all or cached".into());
+        if !matches!(
+            options.profile.as_str(),
+            "one" | "weighted-recall" | "macro" | "all" | "cached"
+        ) {
+            return Err("profile must be one, weighted-recall, macro, all or cached".into());
         }
         if !matches!(
             options.workflow.as_str(),
-            "all" | "one-shot" | "streaming" | "shard-merge" | "isolated"
+            "all" | "one-shot" | "accumulator" | "streaming" | "shard-merge" | "isolated"
         ) {
             return Err(
-                "workflow must be all, one-shot, streaming, shard-merge or isolated".into(),
+                "workflow must be all, one-shot, accumulator, streaming, shard-merge or isolated"
+                    .into(),
             );
         }
         if !options.acceleration.is_finite() || options.acceleration < 1.0 {
@@ -114,6 +118,7 @@ impl Options {
     fn metrics(&self) -> &[&str] {
         match self.profile.as_str() {
             "one" => &["accuracy"],
+            "weighted-recall" => &["recall_weighted"],
             "macro" => MACRO,
             "cached" => CACHED,
             _ => ALL,
@@ -263,7 +268,7 @@ impl Stages {
 
 #[derive(Clone, Copy)]
 enum Workflow {
-    OneShot,
+    Accumulator,
     Streaming,
     ShardMerge,
 }
@@ -271,7 +276,7 @@ enum Workflow {
 impl Workflow {
     fn name(self) -> &'static str {
         match self {
-            Self::OneShot => "one-shot",
+            Self::Accumulator => "full accumulator batch",
             Self::Streaming => "streaming updates",
             Self::ShardMerge => "streaming shard merges",
         }
@@ -317,7 +322,7 @@ impl<'a> Workload<'a> {
             merge: Duration::ZERO,
         };
         let batch_size = match workflow {
-            Workflow::OneShot => self.options.samples,
+            Workflow::Accumulator => self.options.samples,
             _ => self.options.batch_size,
         };
         let mut processed = 0;
@@ -345,6 +350,26 @@ impl<'a> Workload<'a> {
         self.expected.check(&stats);
         stages
     }
+}
+
+fn print_one_shot(workload: &Workload<'_>) {
+    let options = workload.options;
+    let elapsed = repeat(options, || {
+        let (scores, elapsed) = timed(|| {
+            workload.plan.evaluate_labels(
+                black_box(options.classes),
+                black_box(LabelSlice::I32(&workload.predictions)),
+                black_box(LabelSlice::I32(&workload.references)),
+            )
+        });
+        assert_eq!(scores.expect("evaluate batch"), workload.expected_scores);
+        elapsed.as_secs_f64() * 1_000.0
+    });
+    let total_ms = median(elapsed);
+    println!(
+        "Production one-shot, prebuilt plan and labels: {total_ms:.6} ms, {:.0} samples/s",
+        options.samples as f64 * 1_000.0 / total_ms,
+    );
 }
 
 fn print_workflow(workload: &Workload<'_>, workflow: Workflow) {
@@ -405,19 +430,14 @@ fn print_isolated(workload: &Workload<'_>) {
         median(merge_us),
     );
 
-    let plan = ClassificationPlan::new(CACHED).expect("parse cached-totals plan");
     let stats = populated(options.classes, &workload.predictions, &workload.references);
-    let accuracy = workload.expected.correct as f64 / workload.expected.total as f64;
     let timing = repeat(options, || {
-        let (scores, elapsed) = timed(|| plan.compute(black_box(&stats)));
-        assert_eq!(
-            scores,
-            vec![("accuracy", accuracy), ("recall_weighted", accuracy)]
-        );
+        let (scores, elapsed) = timed(|| workload.plan.compute(black_box(&stats)));
+        assert_eq!(scores, workload.expected_scores);
         elapsed.as_secs_f64() * 1_000_000.0
     });
     println!(
-        "Isolated cached-totals metric computation: {:.3} us/op",
+        "Isolated accumulator finalization, selected metrics: {:.3} us/op",
         median(timing)
     );
 }
@@ -477,31 +497,40 @@ fn main() {
     );
     let workload = Workload::new(&options);
     println!(
-        "Timings exclude input generation, plan parsing, checks and teardown. Each workflow uses a fresh accumulator."
+        "Timings exclude input generation, plan parsing and checks. Production one-shot includes internal setup and teardown. Staged accumulator totals exclude teardown."
     );
-    println!(
-        "Totals and shares are medians of per-repeat stage sums and ratios. Amdahl is a theoretical upper bound for {:.1}x faster validation/counting, excluding threading overhead.",
-        options.acceleration,
-    );
-    println!(
-        "{:<22} {:>12} {:>12} {:>12} {:>12} {:>12} {:>14} {:>9} {:>10}",
-        "workflow",
-        "construct ms",
-        "count ms",
-        "compute ms",
-        "merge ms",
-        "total ms",
-        "samples/s",
-        "count %",
-        "Amdahl",
-    );
+    if matches!(options.workflow.as_str(), "all" | "one-shot") {
+        print_one_shot(&workload);
+    }
     let workflows: &[Workflow] = match options.workflow.as_str() {
-        "one-shot" => &[Workflow::OneShot],
+        "one-shot" | "isolated" => &[],
+        "accumulator" => &[Workflow::Accumulator],
         "streaming" => &[Workflow::Streaming],
         "shard-merge" => &[Workflow::ShardMerge],
-        "isolated" => &[],
-        _ => &[Workflow::OneShot, Workflow::Streaming, Workflow::ShardMerge],
+        _ => &[
+            Workflow::Accumulator,
+            Workflow::Streaming,
+            Workflow::ShardMerge,
+        ],
     };
+    if !workflows.is_empty() {
+        println!(
+            "Totals and shares are medians of per-repeat stage sums and ratios. Amdahl is a theoretical upper bound for {:.1}x faster validation/counting, excluding threading overhead.",
+            options.acceleration,
+        );
+        println!(
+            "{:<22} {:>12} {:>12} {:>12} {:>12} {:>12} {:>14} {:>9} {:>10}",
+            "workflow",
+            "construct ms",
+            "count ms",
+            "compute ms",
+            "merge ms",
+            "total ms",
+            "samples/s",
+            "count %",
+            "Amdahl",
+        );
+    }
     for &workflow in workflows {
         print_workflow(&workload, workflow);
     }

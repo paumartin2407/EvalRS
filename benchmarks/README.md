@@ -29,20 +29,20 @@ uv run --no-sync --with scikit-learn --with scipy python benchmarks/classificati
 | `medium` | 100,000 | 100 | 10,000 |
 | `large` | 10,000,000 | 1,000 | 100,000 |
 
-Use `--samples`, `--classes`, and `--batch-size` to override a preset. For a two-class run, pass `--classes 2`. Select `one` for accuracy, `macro` for macro precision/recall/F1, or `all` for all ten scores. The default profile is `all`. Select `one-shot`, `streaming`, or `both` with `--mode`. The two sides are generated independently. The `imbalanced` distribution replaces 90% of draws on each side with class 0. Use `--check-only` for numerical verification without timing.
+Use `--samples`, `--classes`, and `--batch-size` to override a preset. For a two-class run, pass `--classes 2`. Select `one` for accuracy, `weighted-recall` for weighted recall, `cached` for both, `macro` for macro precision/recall/F1, or `all` for all ten scores. The default profile is `all`. Select `one-shot`, `streaming`, or `both` with `--mode`. The two sides are generated independently. The `imbalanced` distribution replaces 90% of draws on each side with class 0. Use `--check-only` for numerical verification without timing.
 
 | Path | Timed boundary |
 | --- | --- |
 | Independent scikit-learn | Individual calls on ready int32 arrays. For PRF, use precomputed labels observed in either input and set `zero_division=0`. |
 | Grouped scikit-learn | One per-class PRF call and reductions across the returned scores/support when requested, plus the same calls for the other metrics as the independent path. Both paths account for undefined MCC and kappa outside the individual metric calls and use scikit-learn's reference-supported balanced accuracy. |
-| Fused NumPy | Ready int64 arrays or batch views. Compute supports and true positives using `bincount`, sum per-batch counts in streaming mode, and derive the requested scores from those counts. The accuracy-only path counts matches directly on ready int32 arrays. |
+| Fused NumPy | For trusted in-range labels, compute supports and true positives using `bincount` on ready int64 arrays or batch views, sum per-batch counts in streaming mode, and derive the scores. Match-only profiles count matches directly on ready int32 arrays. |
 | EvalRS lists | Ready lists or ready lists per batch. The API still converts and validates their entries. |
 | EvalRS lists, end to end | Convert both ready arrays with `tolist()` and call the API. Streaming performs the list conversion once per batch. |
 | EvalRS contiguous NumPy | Ready C-contiguous int32 or int64 arrays. Timed calls include binding and validation. |
 | EvalRS NumPy copy path | Ready positive-stride int32 views with gaps between elements, copied inside the adapter. Creation of the strided views is setup. |
 | List preparation | Two `tolist()` calls on ready int32 arrays. |
 
-EvalRS one-shot includes the API's evaluator construction and score calculation. EvalRS streaming includes evaluator construction, each update, and final score calculation. Slicing ready batches is setup. NumPy's streaming baseline similarly starts with empty aggregate counts each invocation. The peak RSS subprocess for each row also includes imports, canonical array generation, and that row's specific setup.
+EvalRS one-shot calls `evaluate`, including input validation and scoring. One-shot match-only profiles use scalar match counts. Streaming includes evaluator construction, each update with full class counts, and final score calculation. Slicing ready batches is setup. NumPy's streaming baseline similarly starts with empty aggregate counts each invocation. Compare like dtypes when isolating kernel costs and account for precomputed scikit-learn class metadata and trusted NumPy inputs. The peak RSS subprocess for each row also includes imports, canonical array generation, and that row's specific setup. Each run prints the protocol, runner and extension hashes, versions, affinity, and thread settings.
 
 The following commands reproduce the sequential runs from the project root after the release setup. The Linux timing runs used CPU 6 via `taskset -c 6`. Use a CPU in the current affinity mask if CPU 6 is unavailable, or omit `taskset` on platforms without it.
 
@@ -53,13 +53,13 @@ uv run --no-sync --with scikit-learn --with scipy taskset -c 6 python benchmarks
 uv run --no-sync --with scikit-learn --with scipy taskset -c 6 python benchmarks/classification.py --samples 1000000 --classes 100 --batch-size 16384 --seed 42 --distribution imbalanced --profile macro --mode streaming
 ```
 
-## Sequential Python results
+## Historical sequential Python results
 
 The release-wheel runs used an AMD Ryzen AI 7 350 on x86-64 Linux, affinity CPU 6, and one numerical-library thread. Versions were CPython 3.13.18, rustc 1.101.0, EvalRS 0.1.0, NumPy 2.5.5, SciPy 1.18.1, and scikit-learn 1.10.0. All runs used seed 42 and one untimed warmup. Every numerical check passed. Peak RSS is one isolated Linux `VmHWM` observation per row, including imports and preparation. The small test's RSS is dominated by that process scope.
 
 On the 1,000,000-sample all-ten workload, grouped scikit-learn cut median one-shot time from 365.087 to 142.446 ms. Fused NumPy took 6.798 ms and EvalRS on ready int32 arrays took 2.172 ms. Streaming ready int32 at batch size 16,384 took 2.287 ms against 6.802 ms for fused NumPy. The one-shot strided copy path took 2.737 ms and peaked at 142.51 MiB, compared with 128.15 MiB for ready contiguous int32. Preparing both lists took 4.515 ms separately. Ready lists took 12.693 ms, and the one-shot list path including conversion took 18.925 ms.
 
-The accuracy-only workload had a different ordering. The direct NumPy match count took 0.116 ms and the ready-int32 EvalRS call took 2.224 ms. The latter still validates labels and accumulates the shared statistics. These measurements establish the sequential baselines for task C. Python measurements include their API boundaries and do not estimate the Rust accumulation share.
+The historical accuracy-only workload had a different ordering. The direct NumPy match count took 0.116 ms and the ready-int32 EvalRS call took 2.224 ms under the former full-accumulator one-shot implementation. The current one-shot path validates labels and uses match counts. Python measurements include their API boundaries and do not estimate the Rust accumulation share.
 
 
 ### All ten metrics, 1,000,000 samples and 100 classes
@@ -138,7 +138,7 @@ Uniform labels, two repeats, streaming batch size 128.
 
 ## Native multiclass stages
 
-The standalone harness measures prebuilt `i32` slices in the release build. The following commands reproduce the runs after the Rust setup in the project README.
+The standalone harness measures prebuilt `i32` slices in release mode. `--workflow one-shot` measures the complete `ClassificationPlan::evaluate_labels` call, including validation, any internal accumulator setup and teardown, and scoring. `--workflow accumulator` measures the full-accumulator control on the same batch, with separate construction, total validation/counting, and finalization timings. `streaming` measures multiple updates into one accumulator, `shard-merge` measures updates and merges for separate shards, and `isolated` measures merge and finalization from populated state. `all` runs each boundary. Input generation, plan parsing and verification are outside the timed regions. Compare the production path and its full-accumulator control with `--profile cached`. Run them in separate processes to observe each process peak RSS, which includes preparation and checks.
 
 ```sh
 taskset -c 6 cargo bench -p evalrs-core --bench classification --locked -- \
@@ -147,26 +147,26 @@ taskset -c 6 cargo bench -p evalrs-core --bench classification --locked -- \
 taskset -c 6 cargo bench -p evalrs-core --bench classification --locked -- \
   --samples 10000000 --classes 1000 --batch-size 131072 --distribution imbalanced \
   --profile all --seed 42 --warmups 2 --repeats 5
-for profile in one macro all; do
+for profile in one weighted-recall cached macro all; do
   taskset -c 6 cargo bench -p evalrs-core --bench classification --locked -- \
     --samples 1000 --classes 10 --batch-size 256 --distribution uniform \
     --profile "$profile" --seed 42 --warmups 1 --repeats 2
 done
 ```
 
-These runs used rustc 1.101.0 on Linux x86-64 on an AMD Ryzen AI 7 350, pinned to logical CPU 6. The native harness generates its own seeded inputs with SplitMix64. Predictions and references are drawn independently, with 90% probability of class 0 in the imbalanced case. The harness prepares the input slices and parses the plan before timing. Each workflow starts with a fresh accumulator. A separate merge measurement starts with an independently populated destination and a reusable source. The validation checks compare all three count vectors and both cached counts with an independent count, and verify that the workflow scores agree.
+The historical runs used rustc 1.101.0 on Linux x86-64 on an AMD Ryzen AI 7 350, pinned to logical CPU 6. The native harness generates its own seeded inputs with SplitMix64. Predictions and references are drawn independently, with 90% probability of class 0 in the imbalanced case. The staged workflows start with a fresh accumulator. A separate merge measurement starts with an independently populated destination and a reusable source. The validation checks compare all three count vectors and both cached counts with an independent count, and verify that production and staged scores agree.
 
 The 1,000,000-sample, 100-class, all-ten run measured these medians. Direct streaming updates one state. Sharded streaming constructs, updates, and merges each shard. Each total is the median of per-repeat sums of its timed stages. Validation/counting share is the median of the paired stage-to-total ratios.
 
 | Workflow | Construct ms | Validate and count ms | Compute ms | Merge ms | Staged total ms | Samples/s | Count share | 4× count upper bound | Peak RSS MiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| One-shot | 0.000070 | 2.178493 | 0.000581 | — | 2.179374 | 458,847,357 | 99.97% | 3.996× | 10.17 |
+| Full accumulator batch | 0.000070 | 2.178493 | 0.000581 | — | 2.179374 | 458,847,357 | 99.97% | 3.996× | 10.17 |
 | Direct streaming | 0.000051 | 2.213469 | 0.000832 | — | 2.214361 | 451,597,549 | 99.96% | 3.995× | 10.13 |
 | Sharded streaming | 0.003564 | 2.214907 | 0.000902 | 0.003566 | 2.223042 | 449,834,056 | 99.64% | 3.957× | 10.16 |
 
-The isolated merge median was 0.201 µs. The parsed plan with only accuracy and weighted recall took 0.030 µs from populated stats. At 10,000,000 samples and 1,000 classes, the staged totals were 21.503 ms for one-shot, 22.375 ms for direct streaming, and 22.241 ms for sharded streaming. Their validation/counting shares were 99.97%, 99.97%, and 99.76%. The 10-million-sample process peaked at 78.9 MiB across all workflows.
+The isolated merge median was 0.201 µs. The parsed plan with only accuracy and weighted recall took 0.030 µs from populated stats. At 10,000,000 samples and 1,000 classes, the staged totals were 21.503 ms for the full accumulator batch, 22.375 ms for direct streaming, and 22.241 ms for sharded streaming. Their validation/counting shares were 99.97%, 99.97%, and 99.76%. The 10-million-sample process peaked at 78.9 MiB across all workflows.
 
-To reproduce the million-sample RSS values, rerun the first command in separate processes, appending one of `--workflow one-shot`, `--workflow streaming`, or `--workflow shard-merge` each time. The Linux `VmHWM` in KiB covers the native benchmark process, including prebuilt inputs, independent checks, warmups, and repeats. The table combines the stage medians from the all-workflows run with RSS from those three separate runs.
+For corresponding current RSS measurements, rerun the first command in separate processes, appending one of `--workflow accumulator`, `--workflow streaming`, or `--workflow shard-merge` each time. The Linux `VmHWM` in KiB covers the native benchmark process, including prebuilt inputs, independent checks, warmups, and repeats. The historical table combines the stage medians from one run with RSS from three separate runs.
 
 The Amdahl estimate uses `1 / ((1 − f) + f / 4)`, where `f` is the validation/counting share. It assumes a hypothetical 4× acceleration of that entire stage and excludes added threading overhead. It is an upper bound for these staged native measurements. Python API latency and binding overhead are measured separately in the Python baseline.
 

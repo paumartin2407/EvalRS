@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter
 from dataclasses import dataclass
+import hashlib
 from importlib.metadata import version
 import json
 import os
@@ -45,6 +46,7 @@ NESTED_SCENARIOS = (
     "evalrs-one-shot",
     "evalrs-streaming",
     "sklearn-csr",
+    "fused-csr",
     "sklearn-dense",
 )
 FLAT_SCENARIOS = (
@@ -226,6 +228,35 @@ def sklearn_scores(predictions, references, macro_labels):
     }
 
 
+def fused_csr_scores(predictions, references):
+    """Score ready, shape-matched binary CSR with unique indices and no stored zeros."""
+    samples, classes = predictions.shape
+    shared = predictions.multiply(references).tocsr()
+    predicted_rows = np.diff(predictions.indptr)
+    reference_rows = np.diff(references.indptr)
+    shared_rows = np.diff(shared.indptr)
+    row_sizes = np.add(predicted_rows, reference_rows, dtype=np.int64)
+    differences = (predicted_rows - shared_rows) + (reference_rows - shared_rows).astype(np.int64)
+    class_sizes = np.bincount(predictions.indices, minlength=classes) + np.bincount(
+        references.indices, minlength=classes
+    )
+    class_shared = np.bincount(shared.indices, minlength=classes)
+
+    def safe_ratios(numerators, denominators):
+        return np.divide(
+            numerators, denominators, out=np.zeros(len(numerators)), where=denominators != 0
+        )
+
+    return {
+        "hamming_loss": divide(int(differences.sum()), samples * classes),
+        "jaccard_samples": divide(safe_ratios(shared_rows, row_sizes - shared_rows).sum(), samples),
+        "subset_accuracy": divide(int(np.count_nonzero(differences == 0)), samples),
+        "f1_micro": divide(2 * shared.nnz, predictions.nnz + references.nnz),
+        "f1_macro": divide(safe_ratios(2 * class_shared, class_sizes).sum(), classes),
+        "f1_samples": divide(safe_ratios(2.0 * shared_rows, row_sizes).sum(), samples),
+    }
+
+
 def evalrs_one_shot(predictions, references, classes):
     return _native.evaluate_multilabel(
         predictions=predictions, references=references, metrics=METRICS, num_classes=classes
@@ -294,6 +325,9 @@ def prepare(scenario, workload, args):
         return lambda: evalrs_flat_one_shot(workload.packed(), args.classes)
     if scenario == "evalrs-flat-e2e-streaming":
         return lambda: evalrs_flat_streaming(workload.packed_batches(args.batch_size), args.classes)
+    if scenario == "fused-csr":
+        predictions, references = workload.csr()
+        return lambda: fused_csr_scores(predictions, references)
     if scenario in ("sklearn-csr", "sklearn-dense"):
         predictions, references = workload.csr() if scenario == "sklearn-csr" else workload.dense()
         macro_labels = np.arange(args.classes, dtype=np.int32)
@@ -314,7 +348,7 @@ def prepare(scenario, workload, args):
 
 def verify(workload, args):
     expected = set_reference(*workload.nested(), args.classes)
-    scenarios = ["evalrs-one-shot", "evalrs-streaming", "sklearn-csr", "sklearn-dense"]
+    scenarios = ["evalrs-one-shot", "evalrs-streaming", "sklearn-csr", "fused-csr", "sklearn-dense"]
     if hasattr(_native, "evaluate_multilabel_sparse"):
         scenarios.extend((
             "evalrs-flat-one-shot",
@@ -393,11 +427,17 @@ def describe(workload, args):
     print(f"batch_size={args.batch_size:,} warmups={args.warmups} repeats={args.repeats}")
     print(f"platform={platform.platform()} cpu={cpu_name()} Python={platform.python_version()}")
     affinity = sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else "unavailable"
-    thread_vars = ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS")
+    thread_vars = (
+        "OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "RAYON_NUM_THREADS",
+        "EVALRS_MULTILABEL_MIN_ROWS", "EVALRS_MULTILABEL_REDUCTION", "EVALRS_MULTILABEL_BALANCE",
+    )
     threads = " ".join(f"{key}={os.getenv(key, 'unset')}" for key in thread_vars)
     print(f"affinity={affinity} {threads}")
     print(" ".join(f"{package}={version(package)}" for package in
                    ("evalrs", "numpy", "scipy", "scikit-learn")))
+    runner_sha256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    extension_sha256 = hashlib.sha256(Path(_native.__file__).read_bytes()).hexdigest()
+    print(f"protocol=2 runner_sha256={runner_sha256} extension_sha256={extension_sha256}")
     if command := shutil.which("rustc"):
         toolchain = subprocess.run([command, "--version"], capture_output=True, text=True)
         print(toolchain.stdout.strip() or "Rust toolchain unavailable")

@@ -99,7 +99,7 @@ fn main() {
             for (p, po, r, ro) in &batches {
                 stats.update_sparse(p, po, r, ro).unwrap();
             }
-            (start.elapsed().as_nanos(), plan.compute(&stats))
+            (Some(start.elapsed().as_nanos()), plan.compute(&stats))
         });
     } else {
         let plan = ClassificationPlan::new(&metrics).unwrap();
@@ -111,6 +111,7 @@ fn main() {
                 let r: Vec<_> = references.into_iter().map(i64::from).collect();
                 single(
                     classes,
+                    mode,
                     batches(&ranges, &p, &r, LabelSlice::I64),
                     &plan,
                     warmups,
@@ -129,6 +130,7 @@ fn main() {
                 let r = cast(references);
                 single(
                     classes,
+                    mode,
                     batches(&ranges, &p, &r, LabelSlice::Usize),
                     &plan,
                     warmups,
@@ -138,6 +140,7 @@ fn main() {
             }
             _ => single(
                 classes,
+                mode,
                 batches(&ranges, &predictions, &references, LabelSlice::I32),
                 &plan,
                 warmups,
@@ -178,12 +181,30 @@ fn batches<'a, T>(
 
 fn single(
     classes: usize,
+    mode: &str,
     batches: Vec<(LabelSlice<'_>, LabelSlice<'_>)>,
     plan: &ClassificationPlan,
     warmups: usize,
     repeats: usize,
     jobs: usize,
 ) {
+    if mode == "one-shot" {
+        let [(predictions, references)] = batches.as_slice() else {
+            panic!("one-shot benchmark expects one batch");
+        };
+        let small = || {
+            let labels = LabelSlice::I32(&[0]);
+            std::hint::black_box(plan.evaluate_labels(classes, labels, labels).unwrap());
+        };
+        measure(warmups, repeats, jobs, &small, &|| {
+            (
+                None,
+                plan.evaluate_labels(classes, *predictions, *references)
+                    .unwrap(),
+            )
+        });
+        return;
+    }
     let small = || {
         let mut stats = ClassificationStats::new(classes).unwrap();
         stats
@@ -197,18 +218,22 @@ fn single(
         for &(p, r) in &batches {
             stats.update_labels(p, r).unwrap();
         }
-        (start.elapsed().as_nanos(), plan.compute(&stats))
+        (Some(start.elapsed().as_nanos()), plan.compute(&stats))
     });
 }
 
 type Scores = Vec<(&'static str, f64)>;
+
+fn json_update(nanos: Option<u128>) -> String {
+    nanos.map_or_else(|| "null".to_owned(), |value| value.to_string())
+}
 
 fn measure(
     warmups: usize,
     repeats: usize,
     jobs: usize,
     small: &(impl Fn() + Sync),
-    operation: &(impl Fn() -> (u128, Scores) + Sync),
+    operation: &(impl Fn() -> (Option<u128>, Scores) + Sync),
 ) {
     let before = peak();
     let small_first = std::env::var("EVALRS_BENCH_SMALL_FIRST").as_deref() == Ok("1");
@@ -238,10 +263,15 @@ fn measure(
             trials.push(trial());
         }
         let wall: Vec<_> = trials.iter().map(|row| row.0).collect();
-        let update: Vec<_> = trials.iter().map(|row| row.1).collect();
+        let update = trials
+            .iter()
+            .map(|row| json_update(row.1))
+            .collect::<Vec<_>>()
+            .join(",");
         let values: Vec<_> = scores.iter().map(|(_, score)| *score).collect();
         format!(
-            "{{\"cold_ns\":{cold_ns},\"cold_update_ns\":{cold_update},\"small_first_ns\":{small_first_ns},\"warm_ns\":{wall:?},\"warm_update_ns\":{update:?},\"scores\":{values:?},\"prepared_peak_kib\":{before},\"cold_peak_kib\":{cold_peak},\"peak_kib\":{}}}",
+            "{{\"cold_ns\":{cold_ns},\"cold_update_ns\":{},\"small_first_ns\":{small_first_ns},\"warm_ns\":{wall:?},\"warm_update_ns\":[{update}],\"scores\":{values:?},\"prepared_peak_kib\":{before},\"cold_peak_kib\":{cold_peak},\"peak_kib\":{}}}",
+            json_update(cold_update),
             peak(),
         )
     };

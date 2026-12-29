@@ -5,11 +5,13 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict, dataclass, replace
 import hashlib
+from importlib.metadata import PackageNotFoundError, version
 import itertools
 import json
 import math
 import os
 from pathlib import Path
+import platform
 import random
 import select
 import statistics
@@ -17,6 +19,16 @@ import subprocess
 import sys
 import time
 from types import SimpleNamespace
+
+
+PROTOCOL_VERSION = 2
+RUNNER_FILES = ("threading_campaign.py", "threading_summary.py", "classification.py", "multilabel.py")
+ENVIRONMENT_KEYS = (
+    "OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS",
+    "BLIS_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "OMP_PROC_BIND", "OMP_PLACES",
+    "PYTHONHASHSEED", "PYTHONHOME", "PYTHONPATH", "PYTHON_GIL", "LD_LIBRARY_PATH",
+    "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTUP_TOOLCHAIN",
+)
 
 
 @dataclass(frozen=True)
@@ -69,6 +81,8 @@ class Scenario:
         names = MULTI_METRICS if self.workload.family == "multilabel" else SINGLE_METRICS
         if self.profile == "one":
             return ("subset_accuracy",) if self.workload.family == "multilabel" else names[:1]
+        if self.profile == "cached":
+            return ("accuracy", "recall_weighted")
         if self.profile == "macro":
             return ("f1_macro",) if self.workload.family == "multilabel" else names[1:4]
         return names
@@ -80,9 +94,112 @@ def write_json(path, value):
     pending.replace(path)
 
 
-def prepare(directory, w, seed):
-    if (directory / "expected.json").is_file():
-        return
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def fingerprint(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def wheel_fingerprint(directory):
+    if not directory.is_dir() or not (directory / "evalrs" / "__init__.py").is_file():
+        raise ValueError(f"Expected an unpacked EvalRS wheel at {directory}")
+    files = {
+        path.relative_to(directory).as_posix(): file_sha256(path)
+        for path in sorted(directory.rglob("*"))
+        if path.is_file() and path.suffix not in (".pyc", ".pyo") and "__pycache__" not in path.parts
+    }
+    if not any(path.startswith("evalrs/_native") and path.endswith((".so", ".pyd")) for path in files):
+        raise ValueError(f"The unpacked wheel has no EvalRS native extension at {directory}")
+    return fingerprint(files)
+
+
+def dependency_versions():
+    dependencies = {}
+    for package in ("numpy", "scipy", "scikit-learn", "joblib", "threadpoolctl"):
+        try:
+            dependencies[package] = version(package)
+        except PackageNotFoundError:
+            dependencies[package] = None
+    return dependencies
+
+
+def capture_tool_version(command):
+    try:
+        response = subprocess.run(command, capture_output=True, text=True, timeout=10, check=True)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return response.stdout.strip()
+
+
+def campaign_metadata(args):
+    runner_directory = Path(__file__).resolve().parent
+    lockfile = runner_directory.parent / "Cargo.lock"
+    identity = dict(
+        protocol=PROTOCOL_VERSION,
+        native_sha256={
+            name: file_sha256(getattr(args, name)) for name in ("native", "native_sequential")
+        },
+        wheel_sha256={
+            name: wheel_fingerprint(getattr(args, name)) for name in ("wheel", "sequential_wheel")
+        },
+        runner_sha256={name: file_sha256(runner_directory / name) for name in RUNNER_FILES},
+        cargo_lock_sha256=file_sha256(lockfile) if lockfile.is_file() else None,
+        dependencies=dependency_versions(),
+        rustc_on_path=capture_tool_version(["rustc", "--version", "--verbose"]),
+        python=sys.version,
+        interpreter=str(Path(sys.executable).resolve()),
+        platform=list(platform.uname()),
+        physical_affinity=affinity(True),
+        logical_affinity=affinity(False),
+        environment={key: os.environ.get(key) for key in ENVIRONMENT_KEYS},
+        anchors=[asdict(workload) for workload in ANCHORS],
+        batches=list(BATCHES),
+        threads=list(THREADS),
+        sampling={name: getattr(args, name) for name in ("warmups", "repeats", "trials", "cold_trials")},
+    )
+    return dict(
+        identity=identity,
+        fingerprint=fingerprint(identity),
+        arguments={key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()},
+        hardware=capture_tool_version(["lscpu"]),
+        cargo_lock=lockfile.read_text() if lockfile.is_file() else None,
+    )
+
+
+def ensure_manifest(output, metadata):
+    manifest = output / "manifest.json"
+    if manifest.exists():
+        existing = json.loads(manifest.read_text())
+        if existing.get("identity") != metadata["identity"]:
+            raise RuntimeError("The benchmark provenance changed. Use a new campaign output directory.")
+    else:
+        observations = output / "observations.jsonl"
+        if observations.exists() and observations.stat().st_size:
+            raise RuntimeError("The campaign has observations without a provenance manifest.")
+        write_json(manifest, metadata)
+
+
+def prepare(directory, w, seed, generator_identity):
+    dataset_identity = dict(workload=asdict(w), seed=seed, generator=generator_identity)
+    oracle_path = directory / "expected.json"
+    array_names = ["predictions", "references"]
+    if w.family == "multilabel":
+        array_names.extend(("prediction_offsets", "reference_offsets"))
+    paths = {name: directory / f"{name}.bin" for name in array_names}
+    if oracle_path.is_file():
+        oracle = json.loads(oracle_path.read_text())
+        if oracle.get("dataset") != dataset_identity or any(
+            not path.is_file() or file_sha256(path) != oracle.get("array_sha256", {}).get(name)
+            for name, path in paths.items()
+        ):
+            raise RuntimeError(f"Dataset provenance mismatch at {directory}. Use a new campaign output directory.")
+        return oracle
     import numpy as np
     from classification import fused_numpy, labels
     from multilabel import generate, set_reference
@@ -122,9 +239,16 @@ def prepare(directory, w, seed):
         expected = fused_numpy(((predictions, references),), w.classes, SINGLE_METRICS)
         arrays = {"predictions": predictions, "references": references}
         metadata = {"observed_agreement": float((predictions == references).mean())}
-    for name, array in arrays.items():
-        np.asarray(array, dtype="<i4").tofile(directory / f"{name}.bin")
-    write_json(directory / "expected.json", dict(scores=expected, observed=metadata))
+    for name, path in paths.items():
+        np.asarray(arrays[name], dtype="<i4").tofile(path)
+    oracle = dict(
+        scores=expected,
+        observed=metadata,
+        dataset=dataset_identity,
+        array_sha256={name: file_sha256(path) for name, path in paths.items()},
+    )
+    write_json(oracle_path, oracle)
+    return oracle
 
 
 def ranges(samples, mode, batch):
@@ -243,6 +367,7 @@ def worker(directory, payload):
         numpy_import_ns=numpy_import_ns, preparation_ns=preparation_ns, small_first_ns=small_first_ns,
         scores=[scores[name] for name in spec["metrics"]], prepared_peak_kib=prepared_peak_kib,
         cold_peak_kib=cold_peak_kib, peak_kib=peak(), evalrs_path=evalrs.__file__,
+        extension_path=evalrs._native.__file__,
     )), flush=True)
 
 
@@ -284,12 +409,48 @@ def concurrent_python(command, env, jobs, repeats):
                 child.wait()
 
 
+def select_crossover(records, anchors, cpus):
+    # Primary streaming cases share the default layout, metric profile, and seed.
+    options = {
+        (workload.name, batch): asdict(Scenario(workload, "streaming", batch))
+        for workload in anchors for batch in BATCHES if batch < workload.samples
+    }
+    observed = {}
+    for row in records:
+        if (row["phase"], row["boundary"], row["seed"], row["jobs"], row["cpus"]) != (
+            "primary", "python", 42, 1, cpus
+        ):
+            continue
+        scenario = row["scenario"]
+        key = scenario["workload"]["name"], scenario["batch"]
+        if options.get(key) != scenario or not row["result"][0]["warm_ns"]:
+            continue
+        observed.setdefault((*key, row["threads"]), []).append(
+            statistics.median(row["result"][0]["warm_ns"])
+        )
+
+    chosen = {}
+    for workload in anchors:
+        valid = [batch for batch in BATCHES if (workload.name, batch) in options]
+        if not valid:
+            continue
+        wins = [batch for batch in valid if (workload.name, batch, 0) in observed and any(
+            statistics.median(observed[workload.name, batch, threads])
+            <= 0.95 * statistics.median(observed[workload.name, batch, 0])
+            for threads in (2, 4, 8) if (workload.name, batch, threads) in observed
+        )]
+        center = valid.index(wins[0]) if wins else min(5, len(valid) - 1)
+        chosen[workload.name] = valid[max(0, center - 1):center + 2]
+    return chosen
+
+
 class Campaign:
-    def __init__(self, args):
+    def __init__(self, args, metadata):
         self.args = args
         self.output = args.output.resolve()
         self.output.mkdir(parents=True, exist_ok=True)
         self.raw = self.output / "observations.jsonl"
+        self.fingerprint = metadata["fingerprint"]
         self.observed = set()
         if self.raw.exists():
             with self.raw.open("r+") as handle:
@@ -299,14 +460,27 @@ class Campaign:
                     if not line:
                         break
                     try:
-                        self.observed.add(json.loads(line)["id"])
+                        observation = json.loads(line)
                     except json.JSONDecodeError:
                         if handle.read(1):
                             raise
                         handle.seek(offset)
                         handle.truncate()
-        self.cores = affinity(True)
-        self.logical = affinity(False)
+                        break
+                    if observation.get("campaign") != self.fingerprint:
+                        raise RuntimeError("An observation belongs to a different benchmark campaign.")
+                    self.observed.add(observation["id"])
+                    if not line.endswith("\n"):
+                        handle.write("\n")
+                        break
+        self.cores = metadata["identity"]["physical_affinity"]
+        self.logical = metadata["identity"]["logical_affinity"]
+        self.generator_identity = {
+            "protocol": metadata["identity"]["protocol"],
+            "sources": metadata["identity"]["runner_sha256"],
+            "numpy": metadata["identity"]["dependencies"]["numpy"],
+        }
+        self.datasets = {}
         self.phases = self.output / "phase.txt"
 
     def stage(self, name):
@@ -319,8 +493,11 @@ class Campaign:
             return
         workload = scenario.workload
         directory = self.output / "datasets" / f"{workload.name}-{seed}"
-        prepare(directory, workload, seed)
-        oracle = json.loads((directory / "expected.json").read_text())
+        key = workload, seed
+        if key not in self.datasets:
+            oracle = prepare(directory, workload, seed, self.generator_identity)
+            self.datasets[key] = oracle, fingerprint(oracle)
+        oracle, dataset_id = self.datasets[key]
         metrics = scenario.metrics()
         expected = [oracle["scores"][metric] for metric in metrics]
         warmups = 0 if cold_only else self.args.warmups
@@ -337,8 +514,9 @@ class Campaign:
         affinity_command = ["taskset", "-c", ",".join(map(str, cpus))]
         for boundary in ("native", "python"):
             record = dict(phase=phase, scenario=asdict(scenario), seed=seed, threads=threads, jobs=jobs, cpus=cpus,
-                          boundary=boundary, trial=trial, warmups=warmups, repeats=repeats, small_first=small_first)
-            record_id = hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()[:20]
+                          boundary=boundary, trial=trial, warmups=warmups, repeats=repeats, small_first=small_first,
+                          campaign=self.fingerprint, dataset_id=dataset_id)
+            record_id = fingerprint(record)[:20]
             if record_id in self.observed:
                 continue
             if phase == "stages" and boundary == "python":
@@ -359,16 +537,20 @@ class Campaign:
                         for line in response.stderr.splitlines() if line.startswith("multilabel-stages ")
                     ]
             else:
-                env["PYTHONPATH"] = str(self.args.wheel if threads else self.args.sequential_wheel)
+                wheel = self.args.wheel if threads else self.args.sequential_wheel
+                python_paths = [str(wheel)]
+                if env.get("PYTHONPATH"):
+                    python_paths.append(env["PYTHONPATH"])
+                env["PYTHONPATH"] = os.pathsep.join(python_paths)
                 command = affinity_command + [sys.executable, __file__, "_worker", str(directory), json.dumps(spec)]
                 if jobs > 1:
                     result = concurrent_python(command, env, jobs, repeats)
                 else:
                     result = [json.loads(subprocess.check_output(command, env=env, text=True, timeout=300))]
-                expected_wheel = self.args.wheel if threads else self.args.sequential_wheel
                 for item in result:
-                    if not Path(item["evalrs_path"]).resolve().is_relative_to(expected_wheel.resolve()):
-                        raise RuntimeError(f"Loaded unexpected EvalRS build: {item['evalrs_path']}")
+                    for field in ("evalrs_path", "extension_path"):
+                        if not Path(item[field]).resolve().is_relative_to(wheel):
+                            raise RuntimeError(f"Loaded unexpected EvalRS build: {item[field]}")
             for job in result:
                 if len(job["scores"]) != len(expected) or not all(
                     math.isclose(a, b, rel_tol=1e-10, abs_tol=1e-12) for a, b in zip(job["scores"], expected)
@@ -399,22 +581,8 @@ class Campaign:
         return configs
 
     def crossover(self):
-        observed = {}
-        for line in self.raw.read_text().splitlines():
-            row = json.loads(line)
-            scenario = row["scenario"]
-            if row["phase"] == "primary" and row["boundary"] == "python" and scenario["mode"] == "streaming":
-                key = scenario["workload"]["name"], scenario["batch"], row["threads"]
-                observed.setdefault(key, []).append(statistics.median(row["result"][0]["warm_ns"]))
-        chosen = {}
-        for w in ANCHORS:
-            valid = [b for b in BATCHES if b < w.samples]
-            wins = [b for b in valid if (w.name, b, 0) in observed and any(
-                statistics.median(observed[w.name, b, t]) <= 0.95 * statistics.median(observed[w.name, b, 0])
-                for t in (2, 4, 8) if (w.name, b, t) in observed
-            )]
-            center = valid.index(wins[0]) if wins else min(5, len(valid) - 1)
-            chosen[w.name] = valid[max(0, center - 1):center + 2]
+        with self.raw.open() as handle:
+            chosen = select_crossover((json.loads(line) for line in handle), ANCHORS, self.cores)
         write_json(self.output / "crossover_batches.json", chosen)
         return chosen
 
@@ -432,7 +600,7 @@ class Campaign:
                 add(anchor, replace(anchor, name=f"{anchor.name}-agreement{agreement}", agreement=agreement))
             for layout in ("int64", "strided", "list"):
                 add(anchor, anchor, layout=layout)
-            for profile in ("one", "macro"):
+            for profile in ("one", "cached", "macro"):
                 add(anchor, anchor, profile=profile)
             neighbor = crossover[anchor.name][0]
             configs.extend((Scenario(anchor, "irregular", neighbor), t, False) for t in (0, 2, 4, 8))
@@ -484,6 +652,8 @@ class Campaign:
         self.run("pilot", Scenario(replace(ANCHORS[7], name="pilot-cold", samples=20_000), minimum=256), 4, 0,
                  cold_only=True, small_first=True)
         self.run("pilot", Scenario(replace(ANCHORS[2], name="pilot-int64", samples=1_003), layout="int64"), 4, 0)
+        match_only = replace(ANCHORS[2], name="pilot-match-only", samples=1_003)
+        self.run("pilot", Scenario(match_only, profile="cached", layout="int64"), 4, 0)
 
     def launch(self):
         self.stage("pilot")
@@ -568,24 +738,9 @@ def main():
     options.output.mkdir(parents=True, exist_ok=True)
     with (options.output / ".lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        campaign = Campaign(options)
-        metadata = dict(
-            arguments={k: str(v) if isinstance(v, Path) else v for k, v in vars(options).items()},
-            anchors=[asdict(w) for w in ANCHORS], batches=BATCHES, threads=THREADS,
-            physical_affinity=campaign.cores, logical_affinity=campaign.logical,
-            python=sys.version, platform=list(os.uname()),
-            hardware=subprocess.check_output(["lscpu"], text=True),
-            binary_sha256={
-                name: hashlib.file_digest(getattr(options, name).open("rb"), "sha256").hexdigest()
-                for name in ("native", "native_sequential")
-            },
-        )
-        old = options.output / "manifest.json"
-        if old.exists():
-            previous = json.loads(old.read_text())
-            if previous["binary_sha256"] != metadata["binary_sha256"]:
-                raise RuntimeError("The output already contains observations for different native builds")
-        write_json(old, metadata)
+        metadata = campaign_metadata(options)
+        ensure_manifest(options.output, metadata)
+        campaign = Campaign(options, metadata)
         try:
             campaign.launch()
         except BaseException:

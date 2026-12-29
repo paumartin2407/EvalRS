@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+import hashlib
 import importlib.metadata
 import json
 import os
@@ -26,6 +27,8 @@ import evalrs
 MACRO = ("precision_macro", "recall_macro", "f1_macro")
 PROFILES = {
     "one": ("accuracy",),
+    "weighted-recall": ("recall_weighted",),
+    "cached": ("accuracy", "recall_weighted"),
     "macro": MACRO,
     "all": (
         "accuracy",
@@ -38,6 +41,7 @@ PROFILES = {
         "f1_weighted",
     ),
 }
+MATCH_METRICS = frozenset(PROFILES["cached"])
 PRESETS = {
     "small": (1_000, 10, 128),
     "medium": (100_000, 100, 10_000),
@@ -73,7 +77,7 @@ def labels(samples: int, classes: int, seed: int, distribution: str):
 
 def sklearn_scores(predictions, references, requested, observed, *, grouped, defined_mcc):
     scores = {}
-    if grouped and observed is not None:
+    if grouped and any(name.endswith(("_macro", "_weighted")) for name in requested):
         precision, recall, f1, support = sklearn_metrics.precision_recall_fscore_support(
             references, predictions, labels=observed, average=None, zero_division=0
         )
@@ -155,10 +159,10 @@ def score_counts(predicted, support, true_positives, total, requested):
 
 
 def fused_numpy(batches, classes, requested):
-    if requested == PROFILES["one"]:
+    if MATCH_METRICS.issuperset(requested):
         correct = sum(np.count_nonzero(pred == ref) for pred, ref in batches)
         total = sum(len(ref) for _, ref in batches)
-        return {"accuracy": correct / total}
+        return dict.fromkeys(requested, correct / total if total else 0.0)
 
     total = 0
     counts = None
@@ -213,7 +217,10 @@ def make_case(name, mode, predictions, references, classes, requested, batch_siz
     if name.startswith("sklearn-"):
         observed = None
         defined_mcc = False
-        if len(requested) > 1:
+        if any(
+            name.endswith(("_macro", "_weighted")) or name in ("mcc", "cohen_kappa")
+            for name in requested
+        ):
             predicted = np.bincount(predictions, minlength=classes)
             support = np.bincount(references, minlength=classes)
             observed = np.flatnonzero(predicted + support)
@@ -235,7 +242,7 @@ def make_case(name, mode, predictions, references, classes, requested, batch_siz
             ),
         )
 
-    fused_counts = name == "fused-numpy" and requested != PROFILES["one"]
+    fused_counts = name == "fused-numpy" and not MATCH_METRICS.issuperset(requested)
     if name == "evalrs-numpy-int64" or fused_counts:
         predictions, references = predictions.astype(np.int64), references.astype(np.int64)
     elif name == "evalrs-numpy-copy-i32":
@@ -247,9 +254,9 @@ def make_case(name, mode, predictions, references, classes, requested, batch_siz
         if name == "fused-numpy":
             operation = lambda: fused_numpy(batches, classes, requested)
             boundary = (
-                "ready int64 batch views, accumulate counts, score"
+                "ready int64 batch views, trusted labels, accumulate counts, score"
                 if fused_counts
-                else "ready int32 batch views, count matching pairs, score"
+                else "ready int32 batch views, trusted labels, count matching pairs, score"
             )
         else:
             if name == "evalrs-list":
@@ -264,9 +271,9 @@ def make_case(name, mode, predictions, references, classes, requested, batch_siz
 
     if name == "fused-numpy":
         boundary = (
-            "ready int64 arrays, compute shared counts and score"
+            "ready int64 arrays, trusted labels, compute shared counts and score"
             if fused_counts
-            else "ready int32 arrays, count matching pairs, score"
+            else "ready int32 arrays, trusted labels, count matching pairs, score"
         )
         return Case(
             name,
@@ -387,6 +394,9 @@ def version_info():
                 processor = value.strip()
                 break
     return {
+        "protocol": 2,
+        "runner_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        "extension_sha256": hashlib.sha256(Path(evalrs._native.__file__).read_bytes()).hexdigest(),
         "platform": platform.platform(),
         "cpu": processor or platform.machine(),
         "logical_cpus": os.cpu_count(),
@@ -399,7 +409,10 @@ def version_info():
         "scikit-learn": importlib.metadata.version("scikit-learn"),
         "thread_settings": {
             name: os.environ.get(name)
-            for name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS")
+            for name in (
+                "OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS",
+                "EVALRS_PARALLEL_MIN_SAMPLES", "RAYON_NUM_THREADS",
+            )
         },
     }
 
