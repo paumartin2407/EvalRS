@@ -4,7 +4,7 @@ use std::fmt::Display;
 
 use evalrs_core::classification_stats::LabelSlice;
 use evalrs_core::float_input::FloatSlice;
-use numpy::ndarray::{Dimension, Ix2};
+use numpy::ndarray::{Dimension, Ix1, Ix2};
 use numpy::{
     Element, PyArrayDescrMethods, PyReadonlyArray, PyUntypedArray, PyUntypedArrayMethods, dtype,
 };
@@ -22,6 +22,14 @@ pub(crate) fn with_probabilities<T, E: Display>(
     operation: impl FnOnce(FloatSlice<'_>, LabelSlice<'_>) -> Result<T, E>,
 ) -> PyResult<T> {
     with_labels::<Ix2, _, _>(probabilities, references, Some(num_classes), operation)
+}
+
+pub(crate) fn with_scores_and_labels<T, E: Display>(
+    scores: &Bound<'_, PyAny>,
+    references: &Bound<'_, PyAny>,
+    operation: impl FnOnce(FloatSlice<'_>, LabelSlice<'_>) -> Result<T, E>,
+) -> PyResult<T> {
+    with_labels::<Ix1, _, _>(scores, references, None, operation)
 }
 
 fn with_labels<D: Dimension, T, E: Display>(

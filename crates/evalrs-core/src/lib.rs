@@ -1,5 +1,6 @@
 //! Rust core for EvalRS, independent of the Python bindings.
 
+pub mod binary_ranking;
 pub mod classification;
 pub mod classification_stats;
 pub mod float_input;

@@ -14,6 +14,8 @@ __all__ = [
     "evaluate_multilabel",
     "ProbabilityEvaluator",
     "evaluate_probabilities",
+    "BinaryRankingEvaluator",
+    "evaluate_binary_scores",
 ]
 
 _LabelSequence: TypeAlias = list[int] | tuple[int, ...]
@@ -26,6 +28,8 @@ _Rows: TypeAlias = list[_Row] | tuple[_Row, ...]
 _Real = TypeVar("_Real", bound=float)
 _FloatSequence: TypeAlias = list[_Real] | tuple[_Real, ...]
 _FloatArray: TypeAlias = NDArray[np.float32 | np.float64]
+_FloatInput: TypeAlias = _FloatSequence[_Real] | _FloatArray
+_PredictionValue = TypeVar("_PredictionValue", bound=float)
 _ProbabilityRow = TypeVar(
     "_ProbabilityRow", bound=_FloatSequence[int] | _FloatSequence[float]
 )
@@ -113,3 +117,18 @@ class ProbabilityEvaluator:
     ) -> None: ...
     def compute(self, /) -> dict[str, float]: ...
     def merge(self, /, other: ProbabilityEvaluator) -> None: ...
+
+def evaluate_binary_scores(
+    scores: _FloatInput[_PredictionValue],
+    references: _IntegerInput,
+    metrics: Sequence[str],
+) -> dict[str, float]: ...
+
+@final
+class BinaryRankingEvaluator:
+    def __new__(cls, /, metrics: Sequence[str]) -> BinaryRankingEvaluator: ...
+    def update(
+        self, /, scores: _FloatInput[_PredictionValue], references: _IntegerInput
+    ) -> None: ...
+    def compute(self, /) -> dict[str, float]: ...
+    def merge(self, /, other: BinaryRankingEvaluator) -> None: ...
