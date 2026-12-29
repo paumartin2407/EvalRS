@@ -9,3 +9,5 @@ __pycache__/
 .pytest_cache/
 /tasks/
 EvalRS*.md
+/docs/phase-2-report.md
+/docs/phase-3-report.md
