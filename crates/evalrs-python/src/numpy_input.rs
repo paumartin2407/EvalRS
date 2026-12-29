@@ -3,13 +3,14 @@
 use std::{mem, ptr};
 
 use evalrs_core::classification_stats::{ClassificationStatsError, LabelSlice};
+use numpy::ndarray::{Dimension, Ix1};
 use numpy::npyffi::{
     NPY_ARRAY_ALIGNED, NPY_ARRAY_C_CONTIGUOUS, NPY_ARRAY_ENSUREARRAY, NPY_ARRAY_ENSURECOPY,
     PY_ARRAY_API,
 };
 use numpy::{
-    Element, PyArray1, PyArrayDescr, PyArrayDescrMethods, PyArrayMethods, PyReadonlyArray1,
-    PyUntypedArray, PyUntypedArrayMethods, dtype,
+    Element, PyArray, PyArrayDescr, PyArrayDescrMethods, PyArrayMethods, PyReadonlyArray,
+    PyReadonlyArray1, PyUntypedArray, PyUntypedArrayMethods, dtype,
 };
 use pyo3::exceptions::{PyMemoryError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -63,14 +64,14 @@ fn copy_indices<T: Copy + TryInto<usize>>(values: &[T], name: &str) -> PyResult<
     Ok(indices)
 }
 
-enum Prepared<'py> {
+pub(crate) enum Prepared<'py> {
     Sequence(Vec<usize>),
     I32(ArrayInput<'py, i32>),
     I64(ArrayInput<'py, i64>),
 }
 
 impl<'py> Prepared<'py> {
-    fn new(input: &Bound<'py, PyAny>) -> PyResult<Self> {
+    pub(crate) fn new(input: &Bound<'py, PyAny>) -> PyResult<Self> {
         if input.is_instance_of::<PyList>() || input.is_instance_of::<PyTuple>() {
             return sequence::labels(input).map(Self::Sequence);
         }
@@ -105,7 +106,7 @@ impl<'py> Prepared<'py> {
         ))
     }
 
-    fn readonly(&self) -> PyResult<ReadOnly<'_, 'py>> {
+    pub(crate) fn readonly(&self) -> PyResult<ReadOnly<'_, 'py>> {
         match self {
             Self::Sequence(values) => Ok(ReadOnly::Sequence(values)),
             Self::I32(input) => Ok(ReadOnly::I32(input.readonly()?, &input.descriptor)),
@@ -114,14 +115,15 @@ impl<'py> Prepared<'py> {
     }
 }
 
-struct ArrayInput<'py, T> {
-    array: Bound<'py, PyArray1<T>>,
+pub(crate) struct ArrayInput<'py, T, D = Ix1> {
+    array: Bound<'py, PyArray<T, D>>,
     descriptor: Bound<'py, PyArrayDescr>,
 }
 
-impl<'py, T: Element> ArrayInput<'py, T> {
-    fn prepare(array: &Bound<'py, PyUntypedArray>) -> PyResult<Self> {
-        let array = array.cast::<PyArray1<T>>()?;
+impl<'py, T: Element, D: Dimension> ArrayInput<'py, T, D> {
+    pub(crate) fn prepare(array: &Bound<'py, PyUntypedArray>) -> PyResult<Self> {
+        let array = array.cast::<PyArray<T, D>>()?;
+        check_size::<T>(array.shape())?;
         let array = if direct_layout(array) {
             array.clone()
         } else {
@@ -140,7 +142,7 @@ impl<'py, T: Element> ArrayInput<'py, T> {
                     ptr::null_mut(),
                     flags,
                 );
-                Bound::from_owned_ptr_or_err(py, copy)?.cast_into::<PyArray1<T>>()?
+                Bound::from_owned_ptr_or_err(py, copy)?.cast_into::<PyArray<T, D>>()?
             }
         };
         Ok(Self {
@@ -160,30 +162,58 @@ impl<'py, T: Element> ArrayInput<'py, T> {
         copy_indices(unsafe { checked_slice(&array) }, name)
     }
 
-    fn readonly(&self) -> PyResult<PyReadonlyArray1<'py, T>> {
+    pub(crate) fn readonly(&self) -> PyResult<PyReadonlyArray<'py, T, D>> {
+        self.check(&self.array)?;
         self.array
             .try_readonly()
             .map_err(|error| PyValueError::new_err(error.to_string()))
     }
+
+    pub(crate) fn check(&self, array: &Bound<'_, PyArray<T, D>>) -> PyResult<()> {
+        check_buffer(array, &self.descriptor)
+    }
 }
 
-fn direct_layout<T: Element>(array: &Bound<'_, PyArray1<T>>) -> bool {
+fn direct_layout<T: Element, D: Dimension>(array: &Bound<'_, PyArray<T, D>>) -> bool {
     // SAFETY: The typed wrapper refers to a live NumPy array.
     let aligned = unsafe { (*array.as_array_ptr()).flags & NPY_ARRAY_ALIGNED != 0 };
     array.is_c_contiguous()
         && aligned
         && array.data().is_aligned()
-        && (array.is_empty() || array.strides()[0] == mem::size_of::<T>() as isize)
+        && (array.shape().contains(&0) || packed_strides::<T>(array.shape(), array.strides()))
 }
 
-enum ReadOnly<'a, 'py> {
+fn packed_strides<T>(shape: &[usize], strides: &[isize]) -> bool {
+    let mut expected = mem::size_of::<T>() as isize;
+    for (&size, &stride) in shape.iter().zip(strides).rev() {
+        if stride != expected {
+            return false;
+        }
+        // The size has already been checked and all dimensions are nonzero.
+        expected *= size as isize;
+    }
+    true
+}
+
+fn check_size<T>(shape: &[usize]) -> PyResult<usize> {
+    if shape.contains(&0) {
+        return Ok(0);
+    }
+    shape
+        .iter()
+        .try_fold(1usize, |size, &dimension| size.checked_mul(dimension))
+        .filter(|&size| size <= isize::MAX as usize / mem::size_of::<T>())
+        .ok_or_else(|| PyValueError::new_err("NumPy input exceeds the supported buffer size"))
+}
+
+pub(crate) enum ReadOnly<'a, 'py> {
     Sequence(&'a [usize]),
     I32(PyReadonlyArray1<'py, i32>, &'a Bound<'py, PyArrayDescr>),
     I64(PyReadonlyArray1<'py, i64>, &'a Bound<'py, PyArrayDescr>),
 }
 
 impl ReadOnly<'_, '_> {
-    fn check(&self) -> PyResult<()> {
+    pub(crate) fn check(&self) -> PyResult<()> {
         match self {
             Self::Sequence(_) => Ok(()),
             Self::I32(array, descriptor) => check_buffer(array, descriptor),
@@ -192,7 +222,7 @@ impl ReadOnly<'_, '_> {
     }
 
     // Requires a successful check on these guards after all Python preparation.
-    unsafe fn labels(&self) -> LabelSlice<'_> {
+    pub(crate) unsafe fn labels(&self) -> LabelSlice<'_> {
         match self {
             Self::Sequence(values) => LabelSlice::Usize(values),
             Self::I32(array, _) => LabelSlice::I32(unsafe { checked_slice(array) }),
@@ -201,20 +231,16 @@ impl ReadOnly<'_, '_> {
     }
 }
 
-fn check_buffer<T: Element>(
-    array: &Bound<'_, PyArray1<T>>,
+fn check_buffer<T: Element, D: Dimension>(
+    array: &Bound<'_, PyArray<T, D>>,
     descriptor: &Bound<'_, PyArrayDescr>,
 ) -> PyResult<()> {
-    if array.ndim() != 1 || !array.dtype().is(descriptor) {
+    if D::NDIM != Some(array.ndim()) || !array.dtype().is(descriptor) {
         return Err(PyValueError::new_err(
             "NumPy array rank or dtype changed during input preparation",
         ));
     }
-    if array.is_empty()
-        || (direct_layout(array)
-            && !array.data().is_null()
-            && array.len() <= isize::MAX as usize / mem::size_of::<T>())
-    {
+    if check_size::<T>(array.shape())? == 0 || (direct_layout(array) && !array.data().is_null()) {
         Ok(())
     } else {
         Err(PyValueError::new_err(
@@ -224,9 +250,11 @@ fn check_buffer<T: Element>(
 }
 
 // Requires a checked, unchanged buffer; rust-numpy 0.27 checks contiguity only.
-unsafe fn checked_slice<'a, T: Element>(array: &'a PyReadonlyArray1<'_, T>) -> &'a [T] {
+pub(crate) unsafe fn checked_slice<'a, T: Element, D: Dimension>(
+    array: &'a PyReadonlyArray<'_, T, D>,
+) -> &'a [T] {
     // NumPy's empty arrays need not have an aligned, non-null base address.
-    if array.is_empty() {
+    if array.shape().contains(&0) {
         &[]
     } else {
         array.as_slice().expect("checked NumPy array layout")

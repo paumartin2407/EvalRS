@@ -1,8 +1,10 @@
 use pyo3::prelude::*;
 
 mod classification;
+mod float_input;
 mod multilabel;
 mod numpy_input;
+mod probability;
 mod sequence;
 
 #[pymodule(gil_used = true)]
@@ -10,5 +12,6 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("__version__", evalrs_core::VERSION)?;
     classification::register(module)?;
     multilabel::register(module)?;
+    probability::register(module)?;
     Ok(())
 }

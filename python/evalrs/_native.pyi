@@ -12,6 +12,8 @@ __all__ = [
     "evaluate_multilabel_sparse",
     "MultilabelEvaluator",
     "evaluate_multilabel",
+    "ProbabilityEvaluator",
+    "evaluate_probabilities",
 ]
 
 _LabelSequence: TypeAlias = list[int] | tuple[int, ...]
@@ -21,6 +23,13 @@ _Row = TypeVar("_Row", bound=_LabelSequence)
 _PredictionRow = TypeVar("_PredictionRow", bound=_LabelSequence)
 _ReferenceRow = TypeVar("_ReferenceRow", bound=_LabelSequence)
 _Rows: TypeAlias = list[_Row] | tuple[_Row, ...]
+_Real = TypeVar("_Real", bound=float)
+_FloatSequence: TypeAlias = list[_Real] | tuple[_Real, ...]
+_FloatArray: TypeAlias = NDArray[np.float32 | np.float64]
+_ProbabilityRow = TypeVar(
+    "_ProbabilityRow", bound=_FloatSequence[int] | _FloatSequence[float]
+)
+_ProbabilityInput: TypeAlias = list[_ProbabilityRow] | tuple[_ProbabilityRow, ...] | _FloatArray
 
 def evaluate(
     predictions: _IntegerInput,
@@ -74,3 +83,33 @@ class MultilabelEvaluator:
     ) -> None: ...
     def compute(self, /) -> dict[str, float]: ...
     def merge(self, /, other: MultilabelEvaluator) -> None: ...
+
+def evaluate_probabilities(
+    probabilities: _ProbabilityInput[_ProbabilityRow],
+    references: _IntegerInput,
+    metrics: Sequence[str],
+    *,
+    num_classes: int,
+    calibration_bins: int = 15,
+    normalization_atol: float = 9.5367431640625e-7,
+) -> dict[str, float]: ...
+
+@final
+class ProbabilityEvaluator:
+    def __new__(
+        cls,
+        /,
+        metrics: Sequence[str],
+        *,
+        num_classes: int,
+        calibration_bins: int = 15,
+        normalization_atol: float = 9.5367431640625e-7,
+    ) -> ProbabilityEvaluator: ...
+    def update(
+        self,
+        /,
+        probabilities: _ProbabilityInput[_ProbabilityRow],
+        references: _IntegerInput,
+    ) -> None: ...
+    def compute(self, /) -> dict[str, float]: ...
+    def merge(self, /, other: ProbabilityEvaluator) -> None: ...
