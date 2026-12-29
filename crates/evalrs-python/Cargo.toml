@@ -1,0 +1,17 @@
+[package]
+name = "evalrs-python"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+evalrs-core = { path = "../evalrs-core" }
+numpy = "0.27"
+pyo3 = "0.27"
+
+[build-dependencies]
+pyo3-build-config = "0.27"

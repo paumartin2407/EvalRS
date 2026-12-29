@@ -1,0 +1,16 @@
+[package]
+name = "evalrs-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rayon = "1.10"
+
+[[bench]]
+name = "classification"
+harness = false
+
+[[bench]]
+name = "threading"
+harness = false

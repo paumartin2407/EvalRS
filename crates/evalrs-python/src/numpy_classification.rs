@@ -1,0 +1,247 @@
+//! Prepare multiclass inputs before exposing any NumPy data to the Rust core.
+
+use std::{mem, ptr};
+
+use evalrs_core::classification_stats::{ClassificationStatsError, LabelSlice};
+use numpy::npyffi::{
+    NPY_ARRAY_ALIGNED, NPY_ARRAY_C_CONTIGUOUS, NPY_ARRAY_ENSUREARRAY, NPY_ARRAY_ENSURECOPY,
+    PY_ARRAY_API,
+};
+use numpy::{
+    Element, PyArray1, PyArrayDescr, PyArrayDescrMethods, PyArrayMethods, PyReadonlyArray1,
+    PyUntypedArray, PyUntypedArrayMethods, dtype,
+};
+use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::{PyList, PyTuple};
+
+use crate::sequence;
+
+pub(crate) fn with_labels<T>(
+    predictions: &Bound<'_, PyAny>,
+    references: &Bound<'_, PyAny>,
+    operation: impl FnOnce(LabelSlice<'_>, LabelSlice<'_>) -> Result<T, ClassificationStatsError>,
+) -> PyResult<T> {
+    let predictions = Prepared::new(predictions)?;
+    let references = Prepared::new(references)?;
+    // Both inputs are now converted or copied. Creating the first borrow guard can
+    // initialize rust-numpy's shared registry, so check both buffers after acquiring
+    // the guards and before creating either Rust slice.
+    let predictions = predictions.readonly()?;
+    let references = references.readonly()?;
+    predictions.check()?;
+    references.check()?;
+
+    // SAFETY: Both guarded inputs were checked above. This call has no Python
+    // callbacks or GIL releases, and callers must prevent native alias mutation.
+    let result = unsafe { operation(predictions.labels(), references.labels()) };
+    result.map_err(|error| PyValueError::new_err(error.to_string()))
+}
+
+enum Prepared<'py> {
+    Sequence(Vec<usize>),
+    I32(ArrayInput<'py, i32>),
+    I64(ArrayInput<'py, i64>),
+}
+
+impl<'py> Prepared<'py> {
+    fn new(input: &Bound<'py, PyAny>) -> PyResult<Self> {
+        if input.is_instance_of::<PyList>() || input.is_instance_of::<PyTuple>() {
+            return sequence::labels(input).map(Self::Sequence);
+        }
+
+        let array = input.cast::<PyUntypedArray>().map_err(|_| {
+            PyTypeError::new_err("expected a list, tuple, or one-dimensional NumPy array")
+        })?;
+        // Free-threaded CPython can force the GIL off even for GIL-required modules.
+        if cfg!(any(Py_GIL_DISABLED, PyPy, GraalPy)) {
+            return Err(PyTypeError::new_err(
+                "NumPy inputs require a standard GIL-enabled CPython build",
+            ));
+        }
+        if array.ndim() != 1 {
+            return Err(PyValueError::new_err(
+                "NumPy inputs must be one-dimensional",
+            ));
+        }
+
+        let descriptor = array.dtype();
+        if descriptor.is_native_byteorder() == Some(true) {
+            let py = input.py();
+            if descriptor.is_equiv_to(&dtype::<i32>(py)) {
+                return ArrayInput::prepare(array).map(Self::I32);
+            }
+            if descriptor.is_equiv_to(&dtype::<i64>(py)) {
+                return ArrayInput::prepare(array).map(Self::I64);
+            }
+        }
+        Err(PyTypeError::new_err(
+            "NumPy inputs must have native-endian int32 or int64 dtype",
+        ))
+    }
+
+    fn readonly(&self) -> PyResult<ReadOnly<'_, 'py>> {
+        match self {
+            Self::Sequence(values) => Ok(ReadOnly::Sequence(values)),
+            Self::I32(input) => Ok(ReadOnly::I32(input.readonly()?, &input.descriptor)),
+            Self::I64(input) => Ok(ReadOnly::I64(input.readonly()?, &input.descriptor)),
+        }
+    }
+}
+
+struct ArrayInput<'py, T> {
+    array: Bound<'py, PyArray1<T>>,
+    descriptor: Bound<'py, PyArrayDescr>,
+}
+
+impl<'py, T: Element> ArrayInput<'py, T> {
+    fn prepare(array: &Bound<'py, PyUntypedArray>) -> PyResult<Self> {
+        let array = array.cast::<PyArray1<T>>()?;
+        let array = if direct_layout(array) {
+            array.clone()
+        } else {
+            let py = array.py();
+            let flags = NPY_ARRAY_C_CONTIGUOUS
+                | NPY_ARRAY_ALIGNED
+                | NPY_ARRAY_ENSUREARRAY
+                | NPY_ARRAY_ENSURECOPY;
+            // SAFETY: The input is a live ndarray. A null dtype tells NumPy to
+            // preserve its dtype. NumPy copies strided and unaligned storage in
+            // logical order without constructing Rust references to its elements.
+            unsafe {
+                let copy = PY_ARRAY_API.PyArray_FromArray(
+                    py,
+                    array.as_array_ptr(),
+                    ptr::null_mut(),
+                    flags,
+                );
+                Bound::from_owned_ptr_or_err(py, copy)?.cast_into::<PyArray1<T>>()?
+            }
+        };
+        Ok(Self {
+            descriptor: array.dtype(),
+            array,
+        })
+    }
+
+    fn readonly(&self) -> PyResult<PyReadonlyArray1<'py, T>> {
+        self.array
+            .try_readonly()
+            .map_err(|error| PyValueError::new_err(error.to_string()))
+    }
+}
+
+fn direct_layout<T: Element>(array: &Bound<'_, PyArray1<T>>) -> bool {
+    // SAFETY: The typed wrapper refers to a live NumPy array.
+    let aligned = unsafe { (*array.as_array_ptr()).flags & NPY_ARRAY_ALIGNED != 0 };
+    array.is_c_contiguous()
+        && aligned
+        && array.data().is_aligned()
+        && (array.is_empty() || array.strides()[0] == mem::size_of::<T>() as isize)
+}
+
+enum ReadOnly<'a, 'py> {
+    Sequence(&'a [usize]),
+    I32(PyReadonlyArray1<'py, i32>, &'a Bound<'py, PyArrayDescr>),
+    I64(PyReadonlyArray1<'py, i64>, &'a Bound<'py, PyArrayDescr>),
+}
+
+impl ReadOnly<'_, '_> {
+    fn check(&self) -> PyResult<()> {
+        match self {
+            Self::Sequence(_) => Ok(()),
+            Self::I32(array, descriptor) => check_buffer(array, descriptor),
+            Self::I64(array, descriptor) => check_buffer(array, descriptor),
+        }
+    }
+
+    // Requires a successful check on these guards after all Python preparation.
+    unsafe fn labels(&self) -> LabelSlice<'_> {
+        match self {
+            Self::Sequence(values) => LabelSlice::Usize(values),
+            Self::I32(array, _) => LabelSlice::I32(unsafe { checked_slice(array) }),
+            Self::I64(array, _) => LabelSlice::I64(unsafe { checked_slice(array) }),
+        }
+    }
+}
+
+fn check_buffer<T: Element>(
+    array: &Bound<'_, PyArray1<T>>,
+    descriptor: &Bound<'_, PyArrayDescr>,
+) -> PyResult<()> {
+    if array.ndim() != 1 || !array.dtype().is(descriptor) {
+        return Err(PyValueError::new_err(
+            "NumPy array rank or dtype changed during input preparation",
+        ));
+    }
+    if array.is_empty()
+        || (direct_layout(array)
+            && !array.data().is_null()
+            && array.len() <= isize::MAX as usize / mem::size_of::<T>())
+    {
+        Ok(())
+    } else {
+        Err(PyValueError::new_err(
+            "NumPy array buffer is no longer suitable for a contiguous read",
+        ))
+    }
+}
+
+// Requires a checked, unchanged buffer; rust-numpy 0.27 checks contiguity only.
+unsafe fn checked_slice<'a, T: Element>(array: &'a PyReadonlyArray1<'_, T>) -> &'a [T] {
+    // NumPy's empty arrays need not have an aligned, non-null base address.
+    if array.is_empty() {
+        &[]
+    } else {
+        array.as_slice().expect("checked NumPy array layout")
+    }
+}
+
+#[cfg(all(test, not(any(Py_GIL_DISABLED, PyPy, GraalPy))))]
+mod tests {
+    use std::ffi::CString;
+
+    use pyo3::types::PyDict;
+
+    use super::*;
+
+    #[test]
+    #[ignore = "requires NumPy in PyO3's selected interpreter"]
+    fn numpy_preparation_borrows_contiguous_and_copies_strided_or_unaligned() {
+        Python::initialize();
+        Python::attach(|py| {
+            let globals = PyDict::new(py);
+            globals.set_item("np", py.import("numpy")?)?;
+            for dtype in ["int32", "int64"] {
+                globals.set_item("dtype", dtype)?;
+                for (expression, borrow_original) in [
+                    ("np.arange(4, dtype=dtype)", true),
+                    ("np.arange(8, dtype=dtype)[::2]", false),
+                    ("np.arange(4, dtype=dtype)[::-1]", false),
+                    ("np.arange(4, dtype=dtype)[1:2:2]", false),
+                    (
+                        "np.ndarray(4, dtype=dtype, buffer=bytearray(33), offset=1)",
+                        false,
+                    ),
+                ] {
+                    let code = CString::new(expression).unwrap();
+                    let original = py.eval(&code, Some(&globals), None)?;
+                    let prepared = Prepared::new(&original)?;
+                    let array = match &prepared {
+                        Prepared::I32(input) => input.array.as_any(),
+                        Prepared::I64(input) => input.array.as_any(),
+                        Prepared::Sequence(_) => panic!("expected a prepared ndarray"),
+                    };
+                    assert_eq!(
+                        array.is(&original),
+                        borrow_original,
+                        "{dtype}: {expression}"
+                    );
+                    prepared.readonly()?.check()?;
+                }
+            }
+            Ok::<_, PyErr>(())
+        })
+        .unwrap();
+    }
+}

@@ -1,0 +1,22 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "evalrs"
+dynamic = ["version"]
+description = "A Rust-powered evaluation engine for NLP and machine learning"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.26"]
+
+[dependency-groups]
+dev = ["maturin>=1.9,<2", "pytest>=8.4,<10"]
+
+[tool.maturin]
+manifest-path = "crates/evalrs-python/Cargo.toml"
+module-name = "evalrs._native"
+python-source = "python"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
