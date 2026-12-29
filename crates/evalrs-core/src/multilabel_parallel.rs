@@ -152,11 +152,11 @@ impl MultilabelStats {
             row_ns += timing.1;
             if execution.reduction == Reduction::Touched {
                 for label in touched {
-                    add(&mut self.classes[label], delta.classes[label]);
+                    self.classes[label].add(delta.classes[label]);
                 }
             } else {
                 for (left, right) in self.classes.iter_mut().zip(delta.classes) {
-                    add(left, right);
+                    left.add(right);
                 }
             }
             self.exact_matches += delta.exact_matches;
@@ -175,12 +175,6 @@ impl MultilabelStats {
         }
         Ok(())
     }
-}
-
-fn add(left: &mut LabelCounts, right: LabelCounts) {
-    left.predictions += right.predictions;
-    left.references += right.references;
-    left.intersection += right.intersection;
 }
 
 #[cfg(test)]
@@ -206,7 +200,7 @@ mod tests {
         let offsets = (&[0, 1, 1, 3, 6, 7][..], &[0, 1, 1, 3, 6, 7][..]);
         let mut sequential = MultilabelStats::new(4).unwrap();
         sequential
-            .update_rows(p.iter().copied(), r.iter().copied())
+            .update_rows(p.iter().copied(), r.iter().copied(), || 0)
             .unwrap();
 
         for reduction in [Reduction::Dense, Reduction::Touched] {

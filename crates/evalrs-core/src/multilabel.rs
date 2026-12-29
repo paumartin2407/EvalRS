@@ -1,11 +1,16 @@
 //! Sparse multilabel accumulation and metric computation.
 
-use std::collections::TryReserveError;
+use std::collections::{HashMap, TryReserveError};
 use std::error::Error;
 use std::fmt;
 
 #[path = "multilabel_parallel.rs"]
 mod parallel;
+
+// A batch cannot touch more classes than it has label entries. Keep direct
+// indexing for small class spaces and when that upper bound is less selective.
+const MIN_SPARSE_CLASSES: usize = 16_384;
+const SPARSE_ENTRY_DIVISOR: usize = 32;
 
 /// Validation, allocation, or counter failure for sparse multilabel evaluation.
 #[derive(Debug)]
@@ -112,6 +117,12 @@ impl LabelCounts {
         })
     }
 
+    fn add(&mut self, other: Self) {
+        self.predictions += other.predictions;
+        self.references += other.references;
+        self.intersection += other.intersection;
+    }
+
     fn f1(self) -> f64 {
         ratio(
             2.0 * self.intersection as f64,
@@ -134,6 +145,73 @@ impl Default for RowMarkers {
     }
 }
 
+trait BatchClasses {
+    fn lookup(
+        &mut self,
+        label: usize,
+        input: &'static str,
+        row: usize,
+        num_classes: usize,
+    ) -> Result<(&mut RowMarkers, &mut LabelCounts), MultilabelError>;
+}
+
+struct DenseBatch<'a, const TRACK_TOUCHED: bool> {
+    counts: &'a mut [LabelCounts],
+    markers: &'a mut [RowMarkers],
+    touched: &'a mut Vec<usize>,
+}
+
+impl<const TRACK_TOUCHED: bool> BatchClasses for DenseBatch<'_, TRACK_TOUCHED> {
+    #[inline]
+    fn lookup(
+        &mut self,
+        label: usize,
+        input: &'static str,
+        row: usize,
+        num_classes: usize,
+    ) -> Result<(&mut RowMarkers, &mut LabelCounts), MultilabelError> {
+        let marker = self
+            .markers
+            .get_mut(label)
+            .ok_or(MultilabelError::LabelOutOfRange {
+                input,
+                row,
+                label,
+                num_classes,
+            })?;
+        let counts = &mut self.counts[label];
+        if TRACK_TOUCHED && counts.predictions == 0 && counts.references == 0 {
+            self.touched.push(label);
+        }
+        Ok((marker, counts))
+    }
+}
+
+impl BatchClasses for HashMap<usize, (RowMarkers, LabelCounts)> {
+    fn lookup(
+        &mut self,
+        label: usize,
+        input: &'static str,
+        row: usize,
+        num_classes: usize,
+    ) -> Result<(&mut RowMarkers, &mut LabelCounts), MultilabelError> {
+        if label >= num_classes {
+            return Err(MultilabelError::LabelOutOfRange {
+                input,
+                row,
+                label,
+                num_classes,
+            });
+        }
+        if self.len() == self.capacity() {
+            self.try_reserve(1)
+                .map_err(MultilabelError::AllocationFailed)?;
+        }
+        let (markers, counts) = self.entry(label).or_default();
+        Ok((markers, counts))
+    }
+}
+
 /// Mergeable counts and sample score sums for sparse multilabel inputs.
 #[derive(Debug)]
 #[cfg_attr(test, derive(Clone, PartialEq))]
@@ -153,15 +231,19 @@ impl MultilabelStats {
         if num_classes == 0 {
             return Err(MultilabelError::InvalidClassCount);
         }
-        Ok(Self {
-            classes: class_vector(num_classes)?,
+        Ok(Self::empty(class_vector(num_classes)?))
+    }
+
+    fn empty(classes: Vec<LabelCounts>) -> Self {
+        Self {
+            classes,
             totals: LabelCounts::default(),
             samples: 0,
             exact_matches: 0,
             symmetric_difference: 0,
             jaccard_sum: 0.0,
             sample_f1_sum: 0.0,
-        })
+        }
     }
 
     /// Add paired sparse sets, leaving the state intact if any row is invalid.
@@ -170,12 +252,19 @@ impl MultilabelStats {
         predictions: &[Vec<usize>],
         references: &[Vec<usize>],
     ) -> Result<(), MultilabelError> {
+        let active = || {
+            predictions
+                .iter()
+                .chain(references)
+                .map(Vec::len)
+                .fold(0usize, usize::saturating_add)
+        };
         let predictions = predictions.iter().map(Vec::as_slice);
         let references = references.iter().map(Vec::as_slice);
         if let Some(execution) = self.parallel_execution(predictions.len(), references.len()) {
             return self.update_parallel(predictions, references, None, execution);
         }
-        self.update_rows(predictions, references)
+        self.update_rows(predictions, references, active)
     }
 
     /// Add flat sets with row offsets. An invalid batch leaves the state intact.
@@ -199,13 +288,18 @@ impl MultilabelStats {
                 execution,
             );
         }
-        self.update_rows(predictions, references)
+        self.update_rows(predictions, references, || {
+            prediction_indices
+                .len()
+                .saturating_add(reference_indices.len())
+        })
     }
 
     fn update_rows<'a>(
         &mut self,
         predictions: impl ExactSizeIterator<Item = &'a [usize]>,
         references: impl ExactSizeIterator<Item = &'a [usize]>,
+        active: impl FnOnce() -> usize,
     ) -> Result<(), MultilabelError> {
         if predictions.len() != references.len() {
             return Err(MultilabelError::MismatchedRows {
@@ -214,6 +308,24 @@ impl MultilabelStats {
             });
         }
         if predictions.len() == 0 {
+            return Ok(());
+        }
+
+        let classes = self.classes.len();
+        if classes >= MIN_SPARSE_CLASSES && active() <= classes / SPARSE_ENTRY_DIVISOR {
+            let mut delta = Self::empty(Vec::new());
+            delta.samples =
+                u64::try_from(predictions.len()).map_err(|_| MultilabelError::CounterOverflow)?;
+            let mut scratch = HashMap::new();
+            for (row, (prediction, reference)) in predictions.zip(references).enumerate() {
+                delta.count_row(prediction, reference, &mut scratch, row, classes)?;
+            }
+            // Validate every aggregate before applying any per-class delta.
+            // Each class count is bounded by the checked sample total.
+            self.merge_totals(&delta)?;
+            for (label, (_, counts)) in scratch {
+                self.classes[label].add(counts);
+            }
             return Ok(());
         }
 
@@ -243,30 +355,37 @@ impl MultilabelStats {
         delta.samples = samples;
         let mut markers = class_vector::<RowMarkers>(num_classes)?;
         let ready = timings.is_some().then(std::time::Instant::now);
+        let mut batch = DenseBatch::<TRACK_TOUCHED> {
+            counts: &mut delta.classes,
+            markers: &mut markers,
+            touched,
+        };
+        let mut totals = Self::empty(Vec::new());
         for (row, (predictions, references)) in predictions.zip(references).enumerate() {
-            delta.count_row::<TRACK_TOUCHED>(
+            totals.count_row(
                 predictions,
                 references,
-                &mut markers,
+                &mut batch,
                 first_row + row,
-                touched,
+                num_classes,
             )?;
         }
+        delta.merge_totals(&totals)?;
         if let (Some(timings), Some(start), Some(ready)) = (timings, start, ready) {
             *timings = ((ready - start).as_nanos(), ready.elapsed().as_nanos());
         }
         Ok(delta)
     }
 
-    fn count_row<const TRACK_TOUCHED: bool>(
+    #[inline]
+    fn count_row(
         &mut self,
         predictions: &[usize],
         references: &[usize],
-        markers: &mut [RowMarkers],
+        batch: &mut impl BatchClasses,
         row: usize,
-        touched: &mut Vec<usize>,
+        num_classes: usize,
     ) -> Result<(), MultilabelError> {
-        let num_classes = self.classes.len();
         let prediction_count =
             u64::try_from(predictions.len()).map_err(|_| MultilabelError::CounterOverflow)?;
         let reference_count =
@@ -274,14 +393,7 @@ impl MultilabelStats {
         // Duplicate checks limit each class to one increment per side per row.
         // The batch's checked sample count therefore bounds the class counters.
         for &label in predictions {
-            let marker = markers
-                .get_mut(label)
-                .ok_or(MultilabelError::LabelOutOfRange {
-                    input: "predictions",
-                    row,
-                    label,
-                    num_classes,
-                })?;
+            let (marker, counts) = batch.lookup(label, "predictions", row, num_classes)?;
             if marker.prediction == row {
                 return Err(MultilabelError::DuplicateLabel {
                     input: "predictions",
@@ -290,23 +402,12 @@ impl MultilabelStats {
                 });
             }
             marker.prediction = row;
-            let counts = &mut self.classes[label];
-            if TRACK_TOUCHED && counts.predictions == 0 && counts.references == 0 {
-                touched.push(label);
-            }
             counts.predictions += 1;
         }
 
         let mut intersection = 0;
         for &label in references {
-            let marker = markers
-                .get_mut(label)
-                .ok_or(MultilabelError::LabelOutOfRange {
-                    input: "references",
-                    row,
-                    label,
-                    num_classes,
-                })?;
+            let (marker, counts) = batch.lookup(label, "references", row, num_classes)?;
             if marker.reference == row {
                 return Err(MultilabelError::DuplicateLabel {
                     input: "references",
@@ -316,12 +417,8 @@ impl MultilabelStats {
             }
             marker.reference = row;
             let shared = u64::from(marker.prediction == row);
-            let counts = &mut self.classes[label];
-            if TRACK_TOUCHED && counts.predictions == 0 && counts.references == 0 {
-                touched.push(label);
-            }
             counts.references += 1;
-            self.classes[label].intersection += shared;
+            counts.intersection += shared;
             intersection += shared;
         }
 
@@ -354,18 +451,19 @@ impl MultilabelStats {
                 actual: other.classes.len(),
             });
         }
+        self.merge_totals(other)?;
+        for (left, right) in self.classes.iter_mut().zip(&other.classes) {
+            left.add(*right);
+        }
+        Ok(())
+    }
+
+    fn merge_totals(&mut self, other: &Self) -> Result<(), MultilabelError> {
         let samples = checked_add(self.samples, other.samples)?;
         let totals = self.totals.checked_add(other.totals)?;
         let symmetric_difference =
             checked_add(self.symmetric_difference, other.symmetric_difference)?;
-
-        // Each per-class counter and the exact-match count are bounded by the
-        // sample count because a row uses each class at most once per side.
-        for (left, right) in self.classes.iter_mut().zip(&other.classes) {
-            left.predictions += right.predictions;
-            left.references += right.references;
-            left.intersection += right.intersection;
-        }
+        // Each class counter and the exact-match count are bounded by samples.
         self.samples = samples;
         self.totals = totals;
         self.symmetric_difference = symmetric_difference;
@@ -509,6 +607,58 @@ mod tests {
         "f1_macro",
         "f1_samples",
     ];
+
+    #[test]
+    fn sparse_delta_matches_dense_counts_and_recovers_after_late_errors() {
+        let classes = MIN_SPARSE_CLASSES;
+        let last_class = classes - 1;
+        let predictions: &[&[usize]] = &[&[last_class, 3], &[], &[2]];
+        let references: &[&[usize]] = &[&[3, last_class], &[last_class], &[3, 2]];
+        let mut sparse = MultilabelStats::new(classes).unwrap();
+        let mut dense = MultilabelStats::new(classes).unwrap();
+        let update = |stats: &mut MultilabelStats, references: &[&[usize]], active| {
+            stats.update_rows(
+                predictions.iter().copied(),
+                references.iter().copied(),
+                || active,
+            )
+        };
+        update(&mut sparse, references, 9).unwrap();
+        update(&mut dense, references, classes).unwrap();
+        assert_eq!(sparse, dense);
+
+        assert!(matches!(
+            update(&mut sparse, &[references[0], references[1], &[2, 2]], 9),
+            Err(MultilabelError::DuplicateLabel {
+                input: "references",
+                row: 2,
+                label: 2,
+            })
+        ));
+        assert!(matches!(
+            update(&mut sparse, &[references[0], references[1], &[classes]], 8),
+            Err(MultilabelError::LabelOutOfRange {
+                input: "references",
+                row: 2,
+                label,
+                ..
+            }) if label == classes
+        ));
+        assert_eq!(sparse, dense);
+
+        let mut merged = sparse.clone();
+        merged.merge(&dense).unwrap();
+        update(&mut sparse, references, 9).unwrap();
+        assert_eq!(sparse, merged);
+
+        sparse.samples = u64::MAX - 2;
+        let before = sparse.clone();
+        assert!(matches!(
+            update(&mut sparse, references, 9),
+            Err(MultilabelError::CounterOverflow)
+        ));
+        assert_eq!(sparse, before);
+    }
 
     fn assert_close(actual: f64, expected: f64) {
         assert!(

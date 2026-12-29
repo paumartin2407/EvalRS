@@ -3,7 +3,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use crate::sequence;
+use crate::{numpy_input, sequence};
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(evaluate_multilabel_sparse, module)?)?;
@@ -49,9 +49,11 @@ impl MultilabelEvaluator {
 
     /// Add paired flattened rows using separate class indices and row offsets.
     ///
-    /// Provide each input as a list or tuple of integers. Offsets start at zero,
-    /// end at the indices length, and never decrease. Two equal consecutive
-    /// offsets represent an empty row. An invalid batch leaves the state intact.
+    /// Each input may be a list, tuple, or 1-D NumPy array of native-endian
+    /// signed int32 or int64. Offsets start at zero, end at the indices length,
+    /// and never decrease. Two equal consecutive offsets represent an empty row.
+    /// Callers must prevent concurrent mutation of the arrays during the call.
+    /// An invalid batch leaves the state intact.
     fn update_sparse(
         &mut self,
         prediction_indices: &Bound<'_, PyAny>,
@@ -61,10 +63,10 @@ impl MultilabelEvaluator {
     ) -> PyResult<()> {
         self.stats
             .update_sparse(
-                &sequence::labels(prediction_indices)?,
-                &sequence::labels(prediction_offsets)?,
-                &sequence::labels(reference_indices)?,
-                &sequence::labels(reference_offsets)?,
+                &numpy_input::owned_indices(prediction_indices, "prediction_indices")?,
+                &numpy_input::owned_indices(prediction_offsets, "prediction_offsets")?,
+                &numpy_input::owned_indices(reference_indices, "reference_indices")?,
+                &numpy_input::owned_indices(reference_offsets, "reference_offsets")?,
             )
             .map_err(value_error)
     }
@@ -122,8 +124,10 @@ fn evaluate_multilabel<'py>(
 
 /// Compute sparse multilabel scores from class indices and row offsets.
 ///
-/// Each input is a list or tuple of integers. Offsets start at zero, never
-/// decrease, and end at the length of their indices. For example:
+/// Each input may be a list, tuple, or 1-D NumPy array of native-endian
+/// signed int32 or int64. Offsets start at zero, never decrease, and end at
+/// the length of their indices. Callers must prevent concurrent mutation
+/// of the arrays during the call. For example:
 ///
 ///     evaluate_multilabel_sparse(
 ///         prediction_indices=[0, 2],

@@ -1,4 +1,4 @@
-//! Prepare multiclass inputs before exposing any NumPy data to the Rust core.
+//! Prepare integer inputs before exposing any NumPy data to the Rust core.
 
 use std::{mem, ptr};
 
@@ -11,7 +11,7 @@ use numpy::{
     Element, PyArray1, PyArrayDescr, PyArrayDescrMethods, PyArrayMethods, PyReadonlyArray1,
     PyUntypedArray, PyUntypedArrayMethods, dtype,
 };
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::{PyMemoryError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
 
@@ -36,6 +36,31 @@ pub(crate) fn with_labels<T>(
     // callbacks or GIL releases, and callers must prevent native alias mutation.
     let result = unsafe { operation(predictions.labels(), references.labels()) };
     result.map_err(|error| PyValueError::new_err(error.to_string()))
+}
+
+/// Convert sparse indices or offsets to the core's native index width.
+pub(crate) fn owned_indices(input: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<usize>> {
+    match Prepared::new(input)? {
+        Prepared::Sequence(values) => Ok(values),
+        Prepared::I32(array) => array.copy_indices(name),
+        Prepared::I64(array) => array.copy_indices(name),
+    }
+}
+
+fn copy_indices<T: Copy + TryInto<usize>>(values: &[T], name: &str) -> PyResult<Vec<usize>> {
+    let mut indices = Vec::new();
+    indices
+        .try_reserve_exact(values.len())
+        .map_err(|error| PyMemoryError::new_err(error.to_string()))?;
+    for (index, &value) in values.iter().enumerate() {
+        let value = value.try_into().map_err(|_| {
+            PyValueError::new_err(format!(
+                "{name}[{index}] must be a nonnegative integer representable as a native index"
+            ))
+        })?;
+        indices.push(value);
+    }
+    Ok(indices)
 }
 
 enum Prepared<'py> {
@@ -122,6 +147,17 @@ impl<'py, T: Element> ArrayInput<'py, T> {
             descriptor: array.dtype(),
             array,
         })
+    }
+
+    fn copy_indices(&self, name: &str) -> PyResult<Vec<usize>>
+    where
+        T: Copy + TryInto<usize>,
+    {
+        let array = self.readonly()?;
+        check_buffer(&array, &self.descriptor)?;
+        // SAFETY: The guard and buffer were checked. The copy has no Python
+        // callbacks or GIL release, and callers must prevent alias mutation.
+        copy_indices(unsafe { checked_slice(&array) }, name)
     }
 
     fn readonly(&self) -> PyResult<PyReadonlyArray1<'py, T>> {

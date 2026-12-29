@@ -18,7 +18,11 @@ Python sequence elements must be integer IDs. Booleans, floats, strings, and mal
 
 ### Flat inputs for sparse multilabel
 
-`evalrs._native.evaluate_multilabel_sparse` and `MultilabelEvaluator.update_sparse` also accept separate class indices and row offsets for predictions and references. All four inputs are lists or tuples of integers. Each offset sequence starts at zero, is nondecreasing, and ends at the length of its indices. Row `j` is the slice from offset `j` up to offset `j + 1`. Repeated offsets represent empty rows, and offsets `[0]` represent a batch with zero rows. The two sides must contain equal numbers of rows. The same label, metric, update, and merge rules apply to both layouts.
+`evalrs.evaluate_multilabel_sparse` and `MultilabelEvaluator.update_sparse` accept separate class indices and row offsets for predictions and references. Each of the four inputs can independently be a list or tuple of Python integers or a one-dimensional NumPy array of native-endian signed `int32` or `int64`. Each offset sequence starts at zero, is nondecreasing, and ends at the length of its indices. Row `j` is the slice from offset `j` up to offset `j + 1`. Repeated offsets represent empty rows, and offsets `[0]` represent a batch with zero rows. The two sides must contain equal numbers of rows. The same label, metric, update, and merge rules apply to both layouts.
+
+Sparse NumPy arrays follow the runtime, dtype, and layout requirements below. EvalRS reads aligned contiguous arrays directly into Rust-owned native-width index buffers without creating Python integers. NumPy prepares contiguous aligned copies for other layouts. Negative array values and values that cannot fit a native index raise `ValueError`. Prevent concurrent mutation of the arrays and their aliases during the call, including mutation by native writers.
+
+For a SciPy CSR indicator matrix, you can pass `indices` and `indptr` directly when every stored entry means a present label and there are no duplicate coordinates. EvalRS reads only the structural arrays, so an explicit stored zero also represents a present label. Normalize the matrix first if your presence semantics depend on its values. Set `num_classes` to the common column count and use inputs with paired rows and the same column mapping. Within each row, sorted and unsorted indices are accepted.
 
 ### NumPy inputs for multiclass
 

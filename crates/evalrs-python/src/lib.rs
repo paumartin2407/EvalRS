@@ -2,7 +2,7 @@ use pyo3::prelude::*;
 
 mod classification;
 mod multilabel;
-mod numpy_classification;
+mod numpy_input;
 mod sequence;
 
 #[pymodule(gil_used = true)]

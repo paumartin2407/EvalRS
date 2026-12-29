@@ -4,7 +4,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use crate::numpy_classification;
+use crate::numpy_input;
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Evaluator>()?;
@@ -52,7 +52,7 @@ impl Evaluator {
         predictions: &Bound<'_, PyAny>,
         references: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        numpy_classification::with_labels(predictions, references, |predictions, references| {
+        numpy_input::with_labels(predictions, references, |predictions, references| {
             self.stats.update_labels(predictions, references)
         })
     }
@@ -109,10 +109,9 @@ fn evaluate<'py>(
             ClassificationStatsError::ZeroClasses.to_string(),
         ));
     }
-    let scores =
-        numpy_classification::with_labels(predictions, references, |predictions, references| {
-            plan.evaluate_labels(num_classes, predictions, references)
-        })?;
+    let scores = numpy_input::with_labels(predictions, references, |predictions, references| {
+        plan.evaluate_labels(num_classes, predictions, references)
+    })?;
     score_dict(py, scores)
 }
 

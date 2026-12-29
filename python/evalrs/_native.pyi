@@ -16,15 +16,15 @@ __all__ = [
 
 _LabelSequence: TypeAlias = list[int] | tuple[int, ...]
 # Array rank and native byte order are checked at runtime.
-_SingleLabelInput: TypeAlias = _LabelSequence | NDArray[np.int32 | np.int64]
+_IntegerInput: TypeAlias = _LabelSequence | NDArray[np.int32 | np.int64]
 _Row = TypeVar("_Row", bound=_LabelSequence)
 _PredictionRow = TypeVar("_PredictionRow", bound=_LabelSequence)
 _ReferenceRow = TypeVar("_ReferenceRow", bound=_LabelSequence)
 _Rows: TypeAlias = list[_Row] | tuple[_Row, ...]
 
 def evaluate(
-    predictions: _SingleLabelInput,
-    references: _SingleLabelInput,
+    predictions: _IntegerInput,
+    references: _IntegerInput,
     metrics: Sequence[str],
     *,
     num_classes: int,
@@ -34,7 +34,7 @@ def evaluate(
 class Evaluator:
     def __new__(cls, /, metrics: Sequence[str], *, num_classes: int) -> Evaluator: ...
     def update(
-        self, /, predictions: _SingleLabelInput, references: _SingleLabelInput
+        self, /, predictions: _IntegerInput, references: _IntegerInput
     ) -> None: ...
     def compute(self, /) -> dict[str, float]: ...
     def merge(self, /, other: Evaluator) -> None: ...
@@ -47,10 +47,10 @@ def evaluate_multilabel(
     num_classes: int,
 ) -> dict[str, float]: ...
 def evaluate_multilabel_sparse(
-    prediction_indices: _LabelSequence,
-    prediction_offsets: _LabelSequence,
-    reference_indices: _LabelSequence,
-    reference_offsets: _LabelSequence,
+    prediction_indices: _IntegerInput,
+    prediction_offsets: _IntegerInput,
+    reference_indices: _IntegerInput,
+    reference_offsets: _IntegerInput,
     metrics: Sequence[str],
     *,
     num_classes: int,
@@ -67,10 +67,10 @@ class MultilabelEvaluator:
     def update_sparse(
         self,
         /,
-        prediction_indices: _LabelSequence,
-        prediction_offsets: _LabelSequence,
-        reference_indices: _LabelSequence,
-        reference_offsets: _LabelSequence,
+        prediction_indices: _IntegerInput,
+        prediction_offsets: _IntegerInput,
+        reference_indices: _IntegerInput,
+        reference_offsets: _IntegerInput,
     ) -> None: ...
     def compute(self, /) -> dict[str, float]: ...
     def merge(self, /, other: MultilabelEvaluator) -> None: ...
