@@ -179,3 +179,29 @@ The million-sample and ten-million-sample imbalanced workloads provide native va
 The [Rayon multiclass report](classification_parallel.md) compares one, two, four, and eight threads against the sequential path, including streaming crossover and peak process RSS. It documents the opt-in prototype and its measured limits.
 
 The [broader threading campaign](threading_campaign.md) covers binary, multiclass, and multilabel workloads, cold starts, and concurrent-job throughput.
+
+## Binary ranking
+
+After the release setup above, run a continuous-score workload and a tied,
+strided workload from the repository root.
+
+```sh
+uv run --no-sync --with scikit-learn python benchmarks/binary_ranking.py \
+  --samples 100000 --batch-size 8192 --seed 42
+uv run --no-sync --with scikit-learn python benchmarks/binary_ranking.py \
+  --samples 100000 --distinct 32 --dtype float32 --layout strided --seed 42
+cargo bench --locked -p evalrs-core --bench binary_ranking -- \
+  100000 32 4 8192 7 42 random
+```
+
+The Python driver checks ROC AUC and average precision against a NumPy
+tie-group reduction before timing. It reports one-shot scoring on ready
+arrays, separate metric calls, streaming through final scoring, validated
+append, repeated scoring on populated state, and merge of prepared shards.
+Strided runs also measure explicit contiguous packing followed by scoring.
+Use `--lists` to measure list conversion separately and with scoring. Each
+JSONL result includes the timing samples and memory from a fresh process.
+
+The Rust harness generates its own inputs and writes CSV timings. It measures
+the native scoring, append, streaming and merge paths, plus two
+sort-only diagnostics. Use `--help` for the positional argument order.
