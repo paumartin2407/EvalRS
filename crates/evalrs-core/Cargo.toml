@@ -18,3 +18,7 @@ harness = false
 [[bench]]
 name = "binary_ranking"
 harness = false
+
+[[bench]]
+name = "probability"
+harness = false

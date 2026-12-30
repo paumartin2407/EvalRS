@@ -205,3 +205,33 @@ JSONL result includes the timing samples and memory from a fresh process.
 The Rust harness generates its own inputs and writes CSV timings. It measures
 the native scoring, append, streaming and merge paths, plus two
 sort-only diagnostics. Use `--help` for the positional argument order.
+
+## Categorical probability
+
+After the release setup above, run a binary workload and a wide multiclass
+workload. The Python comparator uses scikit-learn 1.7 or later for multiclass
+Brier loss.
+
+```sh
+uv run --no-sync --with 'scikit-learn>=1.7' python benchmarks/probability.py \
+  --samples 100000 --classes 2 --batch-size 8192 --dtype float32 --seed 42
+uv run --no-sync --with 'scikit-learn>=1.7' python benchmarks/probability.py \
+  --samples 4096 --classes 512 --batch-size 128 --layout fortran --seed 42
+cargo bench --locked -p evalrs-core --bench probability -- \
+  4096 512 128 7 42
+```
+
+The Python driver checks log loss, Brier score, top-k accuracy and ECE against
+an independent NumPy reduction before timing. The scikit-learn comparison uses
+NumPy for ECE and binary top-k. Ready-input calls include binding and validation.
+Streaming includes fresh state, updates and final scoring on prepared batches.
+Packing and list conversion have separate timings. The two direct-rank NumPy
+cases show the cost with and without matching input checks. Each JSONL result
+includes timing samples and fresh-process memory measurements unless
+`--skip-memory` is set.
+
+Use `--profile one` for log loss alone, or `--profile validation` for top-k with
+`k` equal to the full class count. The latter exercises input validation without
+a ranking pass. Use `--distribution boundary` to generate rows near the
+configured normalization tolerance. The native harness writes CSV timings
+for one-shot, update, streaming, finalization and merge without Python setup.
