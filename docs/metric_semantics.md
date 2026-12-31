@@ -1,5 +1,40 @@
 # EvalRS metric semantics
 
+This page covers hard-label multiclass and sparse multilabel evaluation. The
+[regression contract](regression_contract.md) and
+[categorical probability contract](probability_contract.md) define their
+respective domains. The [binary ranking contract](binary_ranking_contract.md)
+covers ROC AUC and average precision over arbitrary finite scores.
+
+### Python inputs for the floating-point domains
+
+Regression accepts prediction and reference vectors and optional sample weights.
+Probability evaluation accepts a rectangular
+matrix of probability rows and a vector of integer class IDs. Binary ranking
+accepts one score vector and its paired binary reference labels. Vectors and
+matrix rows supplied as Python sequences must be lists or tuples. A
+floating-point sequence accepts Python floats and Python integers that can be
+represented exactly as float64. Booleans and complex values raise `TypeError`.
+Probability references follow the same signed integer array and integer
+sequence rules as hard-label classification.
+
+NumPy floating-point arrays must be native-endian float32 or float64. Aligned,
+packed C-contiguous inputs can be borrowed for the duration of a GIL-protected
+call. Strided, reversed, Fortran-ordered, or unaligned buffers are copied in
+logical order when their layout requires it. These copies preserve the input
+width. The binding holds array guards while Rust reads values without Python
+callbacks or GIL release. Regression and probability evaluators retain metric
+statistics. Binary ranking retains score-label pairs.
+Keep each input and all aliases stable during the call, including against
+native writers. NumPy inputs require standard GIL-enabled CPython. Free-threaded
+CPython accepts the sequence forms.
+
+Unsupported types, byte orders, and array runtimes raise `TypeError`. Shape
+mismatches, invalid finite-value or probability constraints, incompatible
+merges, and invalid metric names raise `ValueError`. Converting Python integers
+outside the range of the receiving index or floating-point type can raise
+`OverflowError`. A Python evaluator cannot merge into itself.
+
 ## Inputs and label space
 
 Both evaluation modes require an explicit integer `num_classes > 0`. Valid class IDs are integers from `0` through `num_classes - 1`. The caller maps external labels to these IDs and uses the same mapping for all batches and shards.
@@ -99,7 +134,7 @@ Metrics are derived from merged counts. Multilabel sample-level Jaccard and F1 a
 
 ## Reference compatibility check
 
-Rebuild the extension before running the seeded multiclass and sparse multilabel checks against scikit-learn.
+Rebuild the extension before running the seeded differential checks against scikit-learn.
 
 ```sh
 uv run --no-sync maturin develop --locked

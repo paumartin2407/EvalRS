@@ -1,6 +1,8 @@
 # EvalRS
 
-EvalRS is a Rust-powered Python package for single-label and sparse multilabel evaluation. It supports one-shot evaluation, streaming batches, and merging worker states.
+EvalRS is a Rust-powered Python package for single-label classification, sparse multilabel classification, regression, categorical probability evaluation, and exact binary ranking. It supports one-shot evaluation, streaming batches, and merging worker states.
+
+See the [implemented metrics by task](docs/metrics.md) for the metric names and Python entry points.
 
 ## Development setup
 
@@ -89,6 +91,32 @@ evaluator.update_sparse(
 )
 assert evaluator.compute() == {"subset_accuracy": 0.5}
 ```
+
+### Regression
+
+`evaluate_regression` accepts paired one-dimensional inputs and optional nonnegative `sample_weight`. It supports `mae`, `mse`, `rmse`, `r2`, `explained_variance`, `mean_error`, `max_error`, `mape`, and `pearson`. Signed error is prediction minus reference, and MAPE is a relative fraction.
+
+```python
+from evalrs import RegressionEvaluator, evaluate_regression
+
+metrics = ["mae", "mse", "rmse", "r2"]
+scores = evaluate_regression(
+    predictions=[1.0, 3.0, 2.0],
+    references=[1.0, 2.0, 3.0],
+    metrics=metrics,
+)
+
+evaluator = RegressionEvaluator(metrics=metrics)
+evaluator.update(predictions=[1.0, 3.0], references=[1.0, 2.0])
+evaluator.update(predictions=[2.0], references=[3.0])
+assert abs(evaluator.compute()["rmse"] - scores["rmse"]) < 1e-12
+
+weighted = RegressionEvaluator(["max_error", "mape", "pearson"])
+weighted.update([1.0, 3.0, 2.0], [1.0, 2.0, 4.0], sample_weight=[1.0, 2.0, 0.0])
+assert weighted.compute()["max_error"] == 1.0
+```
+
+Streaming shards with different metric requests can merge when their weight modes and retained statistics are compatible. Set `extended=True` on an unweighted shard with a legacy metric list if an extended evaluator needs to merge it. [Regression contract](docs/regression_contract.md)
 
 ### Merge worker states in one process
 
