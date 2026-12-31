@@ -1,0 +1,89 @@
+name: Rust and Python CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTUP_TOOLCHAIN: stable
+  OPENBLAS_NUM_THREADS: "1"
+  OMP_NUM_THREADS: "1"
+  MKL_NUM_THREADS: "1"
+
+jobs:
+  rust:
+    name: Rust checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install Rust and lint tools
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Run Rust tests
+        run: cargo test --workspace --locked
+
+  python:
+    name: Python ${{ matrix.python-version }} wheel tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.13", "3.13t"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: python
+        with:
+          python-version: ${{ matrix.python-version }}
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: latest-known
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal
+      - name: Build and install the release wheel
+        env:
+          PYTHON: ${{ steps.python.outputs.python-path }}
+        run: |
+          uv sync --locked --no-install-project --python "$PYTHON"
+          .venv/bin/maturin build --release --locked --compatibility linux --interpreter .venv/bin/python --out dist
+          uv pip install --python .venv/bin/python --no-deps dist/*.whl
+      - name: Install compatibility test dependencies
+        if: matrix.python-version != '3.13t'
+        run: uv pip install --python .venv/bin/python scipy scikit-learn
+      - name: Run Python tests
+        run: .venv/bin/python -m pytest -ra
+      - name: Run Python tests with Rayon enabled
+        if: matrix.python-version == '3.13'
+        env:
+          EVALRS_PARALLEL_MIN_SAMPLES: "2"
+          EVALRS_MULTILABEL_MIN_ROWS: "2"
+          RAYON_NUM_THREADS: "4"
+        run: .venv/bin/python -m pytest -ra
+      - name: Verify the NumPy gate with the GIL disabled
+        if: matrix.python-version == '3.13t'
+        run: |
+          .venv/bin/python -X gil=0 -m pytest -ra \
+            tests/test_binary_ranking.py::test_numpy_gate_keeps_sequence_ranking_available \
+            tests/test_float_domains.py::test_numpy_gate_preserves_sequence_paths
