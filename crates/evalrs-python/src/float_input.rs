@@ -15,6 +15,46 @@ use pyo3::types::{PyFloat, PyInt, PyList, PyTuple};
 use crate::numpy_input::{self, ArrayInput, checked_slice};
 use crate::sequence;
 
+pub(crate) fn with_vectors<T, E: Display>(
+    predictions: &Bound<'_, PyAny>,
+    references: &Bound<'_, PyAny>,
+    operation: impl FnOnce(FloatSlice<'_>, FloatSlice<'_>) -> Result<T, E>,
+) -> PyResult<T> {
+    let predictions = Prepared::<Ix1>::new(predictions, None)?;
+    let references = Prepared::<Ix1>::new(references, None)?;
+    let predictions = predictions.readonly()?;
+    let references = references.readonly()?;
+    predictions.check(None)?;
+    references.check(None)?;
+
+    // SAFETY: Both guards remain live. All Python-side conversions and layout
+    // checks are complete. No Python callback or GIL release occurs in operation.
+    unsafe { operation(predictions.values(), references.values()) }
+        .map_err(|error| PyValueError::new_err(error.to_string()))
+}
+
+pub(crate) fn with_weighted_vectors<T, E: Display>(
+    predictions: &Bound<'_, PyAny>,
+    references: &Bound<'_, PyAny>,
+    sample_weight: &Bound<'_, PyAny>,
+    operation: impl FnOnce(FloatSlice<'_>, FloatSlice<'_>, FloatSlice<'_>) -> Result<T, E>,
+) -> PyResult<T> {
+    let predictions = Prepared::<Ix1>::new(predictions, None)?;
+    let references = Prepared::<Ix1>::new(references, None)?;
+    let weights = Prepared::<Ix1>::new(sample_weight, None)?;
+    let predictions = predictions.readonly()?;
+    let references = references.readonly()?;
+    let weights = weights.readonly()?;
+    predictions.check(None)?;
+    references.check(None)?;
+    weights.check(None)?;
+
+    // SAFETY: All conversions and layout checks are complete, and all three
+    // guards live through the native operation with no Python callback or GIL release.
+    unsafe { operation(predictions.values(), references.values(), weights.values()) }
+        .map_err(|error| PyValueError::new_err(error.to_string()))
+}
+
 pub(crate) fn with_probabilities<T, E: Display>(
     probabilities: &Bound<'_, PyAny>,
     references: &Bound<'_, PyAny>,

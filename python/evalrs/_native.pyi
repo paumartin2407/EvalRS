@@ -12,6 +12,8 @@ __all__ = [
     "evaluate_multilabel_sparse",
     "MultilabelEvaluator",
     "evaluate_multilabel",
+    "RegressionEvaluator",
+    "evaluate_regression",
     "ProbabilityEvaluator",
     "evaluate_probabilities",
     "BinaryRankingEvaluator",
@@ -30,6 +32,8 @@ _FloatSequence: TypeAlias = list[_Real] | tuple[_Real, ...]
 _FloatArray: TypeAlias = NDArray[np.float32 | np.float64]
 _FloatInput: TypeAlias = _FloatSequence[_Real] | _FloatArray
 _PredictionValue = TypeVar("_PredictionValue", bound=float)
+_ReferenceValue = TypeVar("_ReferenceValue", bound=float)
+_WeightValue = TypeVar("_WeightValue", bound=float)
 _ProbabilityRow = TypeVar(
     "_ProbabilityRow", bound=_FloatSequence[int] | _FloatSequence[float]
 )
@@ -87,6 +91,30 @@ class MultilabelEvaluator:
     ) -> None: ...
     def compute(self, /) -> dict[str, float]: ...
     def merge(self, /, other: MultilabelEvaluator) -> None: ...
+
+def evaluate_regression(
+    predictions: _FloatInput[_PredictionValue],
+    references: _FloatInput[_ReferenceValue],
+    metrics: Sequence[str],
+    *,
+    sample_weight: _FloatInput[_WeightValue] | None = None,
+) -> dict[str, float]: ...
+
+@final
+class RegressionEvaluator:
+    def __new__(
+        cls, /, metrics: Sequence[str], *, extended: bool = False
+    ) -> RegressionEvaluator: ...
+    def update(
+        self,
+        /,
+        predictions: _FloatInput[_PredictionValue],
+        references: _FloatInput[_ReferenceValue],
+        *,
+        sample_weight: _FloatInput[_WeightValue] | None = None,
+    ) -> None: ...
+    def compute(self, /) -> dict[str, float]: ...
+    def merge(self, /, other: RegressionEvaluator) -> None: ...
 
 def evaluate_probabilities(
     probabilities: _ProbabilityInput[_ProbabilityRow],

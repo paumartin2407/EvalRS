@@ -6,6 +6,7 @@ mod float_input;
 mod multilabel;
 mod numpy_input;
 mod probability;
+mod regression;
 mod sequence;
 
 #[pymodule(gil_used = true)]
@@ -14,6 +15,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     binary_ranking::register(module)?;
     classification::register(module)?;
     multilabel::register(module)?;
+    regression::register(module)?;
     probability::register(module)?;
     Ok(())
 }

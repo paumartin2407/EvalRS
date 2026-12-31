@@ -1,9 +1,10 @@
-"""Differential checks with independent oracles for categorical probability metrics."""
+"""Differential checks with independent oracles for the floating-point domains."""
 
 import math
 import sys
 import sysconfig
 from bisect import bisect_right
+from decimal import Decimal, localcontext
 from inspect import signature
 
 import numpy as np
@@ -16,7 +17,59 @@ NUMPY_INPUTS = sys.implementation.name == "cpython" and not sysconfig.get_config
     "Py_GIL_DISABLED"
 )
 
+REGRESSION = ("mae", "mse", "rmse", "r2", "explained_variance", "mean_error")
 PROBABILITY = ("log_loss", "brier_score", "top_k_accuracy_1", "top_k_accuracy_2", "ece")
+
+
+@pytest.mark.parametrize("seed", [41, 42, 43, 44])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_regression_matches_independent_metrics(seed, dtype):
+    rng = np.random.default_rng(seed)
+    y = rng.normal(3.0, 5.0, size=513).astype(dtype)
+    p = (y + rng.normal(0.2, 0.9, size=y.shape)).astype(dtype)
+    # Match the native widening before subtraction and reductions.
+    y64, p64 = y.astype(np.float64), p.astype(np.float64)
+    expected = dict(
+        mae=sklearn.mean_absolute_error(y64, p64),
+        mse=sklearn.mean_squared_error(y64, p64),
+        rmse=math.sqrt(sklearn.mean_squared_error(y64, p64)),
+        r2=sklearn.r2_score(y64, p64),
+        explained_variance=sklearn.explained_variance_score(y64, p64),
+        mean_error=math.fsum(p64 - y64) / len(y),
+    )
+    actual = evalrs.evaluate_regression(p if NUMPY_INPUTS else p.tolist(), y.tolist(), REGRESSION)
+    assert actual == pytest.approx(expected, rel=1e-12, abs=1e-12)
+
+
+def test_offset_regression_matches_decimal_oracle():
+    y = [2.0**46 + i / 64 for i in [3, 5, 0, 17, 7, 11, 19, 9] * 71]
+    p = [value + ((i % 5) - 2) / 64 for i, value in enumerate(y)]
+    with localcontext() as context:
+        context.prec = 70
+        target = list(map(Decimal.from_float, y))
+        residual = [Decimal.from_float(prediction) - truth for prediction, truth in zip(p, target)]
+        n = len(y)
+        truth_mean = sum(target) / n
+        error_mean = sum(residual) / n
+        target_m2 = sum((value - truth_mean) ** 2 for value in target)
+        error_m2 = sum((value - error_mean) ** 2 for value in residual)
+        sse = sum(value**2 for value in residual)
+        expected = dict(
+            mae=float(sum(map(abs, residual)) / n),
+            mse=float(sse / n),
+            rmse=float((sse / n).sqrt()),
+            r2=float(1 - sse / target_m2),
+            explained_variance=float(1 - error_m2 / target_m2),
+            mean_error=float(error_mean),
+        )
+    direct = evalrs.evaluate_regression(p, y, REGRESSION)
+    merged = evalrs.RegressionEvaluator(REGRESSION)
+    for start in range(0, n, 13):
+        shard = evalrs.RegressionEvaluator(["mse"])
+        shard.update(p[start : start + 13], y[start : start + 13])
+        merged.merge(shard)
+    assert direct == pytest.approx(expected, rel=1e-12, abs=1e-12)
+    assert merged.compute() == pytest.approx(expected, rel=1e-12, abs=1e-12)
 
 
 def ece_oracle(matrix, targets, bins):
