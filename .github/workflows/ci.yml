@@ -65,8 +65,15 @@ jobs:
       - name: Build and install the release wheel
         env:
           PYTHON: ${{ steps.python.outputs.python-path }}
+          PYTHON_VERSION: ${{ matrix.python-version }}
         run: |
-          uv sync --locked --no-install-project --python "$PYTHON"
+          if [[ "$PYTHON_VERSION" == 3.13t ]]; then
+            # The locked NumPy release has no CPython 3.13t Linux wheel.
+            uv sync --locked --no-install-project --no-install-package numpy --python "$PYTHON"
+            uv pip install --python .venv/bin/python --only-binary :all: 'numpy==2.4.6'
+          else
+            uv sync --locked --no-install-project --python "$PYTHON"
+          fi
           .venv/bin/maturin build --release --locked --compatibility linux --interpreter .venv/bin/python --out dist
           uv pip install --python .venv/bin/python --no-deps dist/*.whl
       - name: Install compatibility test dependencies
