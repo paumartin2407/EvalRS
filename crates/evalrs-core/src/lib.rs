@@ -6,6 +6,7 @@ pub mod classification_stats;
 pub mod float_input;
 pub mod multilabel;
 pub mod probability;
+pub mod regression;
 
 mod parallel;
 
