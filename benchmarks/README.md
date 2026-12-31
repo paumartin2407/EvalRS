@@ -235,3 +235,30 @@ Use `--profile one` for log loss alone, or `--profile validation` for top-k with
 a ranking pass. Use `--distribution boundary` to generate rows near the
 configured normalization tolerance. The native harness writes CSV timings
 for one-shot, update, streaming, finalization and merge without Python setup.
+
+## Scalar regression
+
+After the release setup above, run an unweighted workload and a weighted
+workload with strided inputs from the repository root.
+
+```sh
+uv run --no-sync --with scikit-learn --with scipy python benchmarks/regression_expansion.py \
+  --samples 100000 --batch-size 8192 --profile all --seed 42
+uv run --no-sync --with scikit-learn --with scipy python benchmarks/regression_expansion.py \
+  --samples 100000 --batch-size 8192 --profile all --weights sparse \
+  --dtype float32 --weight-dtype float32 --layout strided --seed 42
+cargo bench --locked -p evalrs-core --bench regression -- 100000 8192 7 all 42
+```
+
+The Python driver checks one-shot and streaming scores against NumPy before
+timing. It compares trusted and validated NumPy reductions and independent
+scikit-learn and SciPy calls where available. Input generation is outside
+the timed calls. Ready-input calls include binding and validation. Streaming
+includes new state, updates on prepared batches, and final scoring. Select
+`--case` to measure packing, update, scoring on populated state, or merge
+separately. Use `--memory` to include peak process memory from a fresh
+subprocess. The driver writes JSONL with the workload and timing samples.
+
+The Rust harness writes CSV for weighted and unweighted one-shot evaluation,
+update, streaming, finalization and merge. The `all` profile also reports
+isolated residual-reduction diagnostics.

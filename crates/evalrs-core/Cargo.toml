@@ -22,3 +22,7 @@ harness = false
 [[bench]]
 name = "probability"
 harness = false
+
+[[bench]]
+name = "regression"
+harness = false
