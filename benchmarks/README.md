@@ -277,3 +277,11 @@ Set `BENCHMARK_CPU` to an allowed logical CPU to pin the sweep on Linux.
 Set `BENCHMARK_PYTHON` to use a specific benchmark interpreter. Arguments
 after the output directory are forwarded to the Python driver, for example
 `--repeats 2` for a shorter verification run.
+
+## Minimal Rust study
+
+The stand-alone comparison harness measures trusted Rust kernels alongside
+the production core and ready-input Python baselines across six domains.
+The study records numerical agreement before timing and describes the
+different validation and accumulation guarantees.
+[Methodology, selected results, and reproduction commands](minimal_rust/README.md)
