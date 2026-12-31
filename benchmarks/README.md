@@ -262,3 +262,18 @@ subprocess. The driver writes JSONL with the workload and timing samples.
 The Rust harness writes CSV for weighted and unweighted one-shot evaluation,
 update, streaming, finalization and merge. The `all` profile also reports
 isolated residual-reduction diagnostics.
+
+For the full regression sweep, use the same release setup and pass a new
+output directory. The sweep writes one JSONL file per workload. It covers
+small and large batches, metric profiles, mixed-width vectors, strided input,
+and several weight distributions.
+
+```sh
+uv run --no-sync --with scikit-learn --with scipy bash \
+  benchmarks/run_regression_expansion.sh target/regression-sweep
+```
+
+Set `BENCHMARK_CPU` to an allowed logical CPU to pin the sweep on Linux.
+Set `BENCHMARK_PYTHON` to use a specific benchmark interpreter. Arguments
+after the output directory are forwarded to the Python driver, for example
+`--repeats 2` for a shorter verification run.
