@@ -11,6 +11,17 @@ pub(super) struct Pearson {
 }
 
 impl Pearson {
+    pub(super) fn from_weighted_block(prediction: CentralMoment, covariance: Sum) -> Self {
+        Self {
+            prediction,
+            covariance,
+        }
+    }
+
+    pub(super) fn regular_weighted_range(self) -> bool {
+        regular_range(self.prediction)
+    }
+
     /// Add one positive-weight observation. The reference delta is measured
     /// from the old reference mean, before the owner updates that moment.
     pub(super) fn add(

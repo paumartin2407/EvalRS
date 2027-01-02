@@ -1,5 +1,7 @@
 //! Extended scalar reductions and weighted centered moments.
 
+mod weighted_blocks;
+
 use super::pearson::{Pearson, collect_blocks};
 use super::percentage::{ExpansionNeeds, Extras};
 use super::{
@@ -64,18 +66,12 @@ impl ExpandedStats {
             }
         }
         match sample_weight {
-            Some(FloatSlice::F32(weights)) => Self::collect::<true, _, _, _>(
-                predictions,
-                references,
-                weights.iter().copied().map(f64::from),
-                needs,
-            ),
-            Some(FloatSlice::F64(weights)) => Self::collect::<true, _, _, _>(
-                predictions,
-                references,
-                weights.iter().copied(),
-                needs,
-            ),
+            Some(FloatSlice::F32(weights)) => {
+                Self::collect_weighted(predictions, references, weights, needs)
+            }
+            Some(FloatSlice::F64(weights)) => {
+                Self::collect_weighted(predictions, references, weights, needs)
+            }
             None => Self::collect::<false, _, _, _>(
                 predictions,
                 references,
@@ -83,6 +79,26 @@ impl ExpandedStats {
                 needs,
             ),
         }
+    }
+
+    fn collect_weighted<P: Copy + Into<f64>, R: Copy + Into<f64>, W: Copy + Into<f64>>(
+        predictions: &[P],
+        references: &[R],
+        weights: &[W],
+        needs: ExpansionNeeds,
+    ) -> Result<Self, RegressionError> {
+        if needs.base.reference_moment && predictions.len() >= MOMENT_BLOCK_SIZE {
+            if let Some(batch) = weighted_blocks::collect(predictions, references, weights, needs)?
+            {
+                return Ok(batch);
+            }
+        }
+        Self::collect::<true, _, _, _>(
+            predictions,
+            references,
+            weights.iter().copied().map(Into::into),
+            needs,
+        )
     }
 
     fn collect<

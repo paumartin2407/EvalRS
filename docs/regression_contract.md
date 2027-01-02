@@ -108,8 +108,12 @@ prediction moment and a compensated prediction-reference covariance. Its
 two norm divisions avoid forming a potentially overflowing product of norms.
 Unweighted batches that request Pearson use the same 256-row block size
 when large enough. Their centered squares and covariance share block
-means, with a scalar replay for range-sensitive moments. Weighted moments
-use a scalar recurrence.
+means, with a scalar replay for range-sensitive moments. Large weighted
+batches with ordinary-scale moment inputs can also use 256-row blocks.
+They retain observation-order compensated raw errors and weight sums,
+combine compensated covariance and grouped centered-square terms, and
+replay the scalar weighted recurrence for range-sensitive inputs. Small
+weighted batches use that scalar recurrence directly.
 
 Weighted reductions maintain a compensated total weight and raw
 weighted sufficient statistics. For centered moments, the pairwise term

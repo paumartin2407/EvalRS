@@ -329,3 +329,56 @@ def test_weighted_matches_independent_sklearn_metrics():
         "pearson": fraction_oracle(p, y, w)["pearson"],
     }
     check(evalrs.evaluate_regression(p.tolist(), y.tolist(), METRICS, sample_weight=w.tolist()), expected)
+
+
+@pytest.mark.parametrize("size", [255, 256, 257, 513])
+def test_weighted_block_boundary_with_opposite_offsets_and_unequal_weights(size):
+    y = [(-1.0 if i < 256 else 1.0) * 2.0**48 + (i % 5) / 8 for i in range(size)]
+    p = [value + (i % 3 - 1) / 8 for i, value in enumerate(y)]
+    w = [0.0 if i % 11 == 0 else (i % 3 + 1) * (2.0**-24 if i < 256 else 2.0**24)
+         for i in range(size)]
+    expected = fraction_oracle(p, y, w)
+    check(evalrs.evaluate_regression(p, y, METRICS, sample_weight=w), expected)
+
+    state = evalrs.RegressionEvaluator(METRICS)
+    for start in range(0, size, 256):
+        shard = evalrs.RegressionEvaluator(METRICS)
+        stop = start + 256
+        shard.update(p[start:stop], y[start:stop], sample_weight=w[start:stop])
+        state.merge(shard)
+    check(state.compute(), expected)
+
+
+@pytest.mark.parametrize("support", [0, 1, 2])
+def test_weighted_block_sparse_support_and_late_errors(support):
+    p = [3.0, 5.0] * 130
+    y = [2.0, 4.5] * 130
+    w = [0.0] * len(p)
+    for index in (254, 259)[:support]:
+        w[index] = 2.0
+    expected = fraction_oracle(p, y, w)
+    check(evalrs.evaluate_regression(p, y, METRICS, sample_weight=w), expected)
+    state = evalrs.RegressionEvaluator(METRICS)
+    state.update(p, y, sample_weight=w)
+    p[258] = math.nan
+    w[259] = -1.0
+    with pytest.raises(ValueError, match=r"predictions\[258\].*finite"):
+        state.update(p, y, sample_weight=w)
+    p[258] = 3.0
+    with pytest.raises(ValueError, match=r"sample_weight\[259\].*finite and nonnegative"):
+        state.update(p, y, sample_weight=w)
+    check(state.compute(), expected)
+
+
+def test_weighted_blocks_keep_ordered_signed_sum_and_replay_extreme_tail():
+    p = [float(2**53), 1.0, -float(2**53), 1.0] * 150
+    y = [0.0] * len(p)
+    w = [1.0] * len(p)
+    expected = fraction_oracle(p, y, w)
+    assert expected["mean_error"] == 0.5
+    check(evalrs.evaluate_regression(p, y, METRICS, sample_weight=w), expected)
+
+    p.extend([2.0**512, -2.0**512])
+    y.extend([2.0**512, -2.0**512])
+    w.extend([2.0**-400, 2.0**-400])
+    check(evalrs.evaluate_regression(p, y, METRICS, sample_weight=w), fraction_oracle(p, y, w))
