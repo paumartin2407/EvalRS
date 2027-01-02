@@ -46,7 +46,8 @@ PY
     sha256sum benchmarks/minimal_rust/{run.sh,runner.py,timing.py,*_cases.py,classification.rs,probability.rs,ranking.rs,regression.rs,native.rs,binding.rs,build.sh}
     sha256sum benchmarks/{binary_ranking,classification,multilabel,probability,regression_expansion,regression_expansion_references,sparse_optimizations}.py
     env | sort | awk -F= '/^(OPENBLAS_NUM_THREADS|OMP_NUM_THREADS|MKL_NUM_THREADS|BLIS_NUM_THREADS|RAYON_NUM_THREADS|EVALRS_PARALLEL_MIN_SAMPLES|EVALRS_MULTILABEL_MIN_ROWS|RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS)=/'
-    printf 'command: %q ' "$0" "$output" "$package" "$build" "$@"
+    printf 'command:'
+    printf ' %q' "$0" "$output" "$package" "$build" "$@"
     printf '\n'
 } > "$output/environment.txt"
 

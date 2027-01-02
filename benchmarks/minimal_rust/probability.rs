@@ -3,6 +3,9 @@
 use evalrs_core::classification_stats::LabelSlice;
 use evalrs_core::float_input::FloatSlice;
 
+// Match the production dispatch for the separate rank pass.
+const MIN_SPLIT_RANK_CLASSES: usize = 10;
+
 enum Metric {
     LogLoss,
     Brier,
@@ -21,41 +24,47 @@ pub struct MinimalProbability {
 
 impl MinimalProbability {
     pub fn new(metrics: &[&str], classes: usize, bins: usize) -> Self {
-        let mut top_k: Vec<_> = metrics
-            .iter()
-            .filter_map(|name| name.strip_prefix("top_k_accuracy_"))
-            .map(|suffix| suffix.parse::<usize>().unwrap())
-            .filter(|&k| k < classes)
-            .collect();
-        top_k.sort_unstable();
-
-        Self {
-            metrics: metrics
-                .iter()
-                .map(|&name| {
-                    let metric = match name {
-                        "log_loss" => Metric::LogLoss,
-                        "brier_score" => Metric::Brier,
-                        "ece" => Metric::Ece,
-                        _ => {
-                            let k = name
-                                .strip_prefix("top_k_accuracy_")
-                                .unwrap()
-                                .parse()
-                                .unwrap();
-                            let index = top_k.partition_point(|&threshold| threshold < k);
-                            Metric::TopK(index)
-                        }
-                    };
-                    (name.to_owned(), metric)
-                })
-                .collect(),
+        let mut plan = Self {
+            metrics: Vec::with_capacity(metrics.len()),
             classes,
-            bins: if metrics.contains(&"ece") { bins } else { 0 },
-            log_loss: metrics.contains(&"log_loss"),
-            brier: metrics.contains(&"brier_score"),
-            top_k,
+            bins: 0,
+            log_loss: false,
+            brier: false,
+            top_k: Vec::new(),
+        };
+        for &name in metrics {
+            let metric = match name {
+                "log_loss" => {
+                    plan.log_loss = true;
+                    Metric::LogLoss
+                }
+                "brier_score" => {
+                    plan.brier = true;
+                    Metric::Brier
+                }
+                "ece" => {
+                    plan.bins = bins;
+                    Metric::Ece
+                }
+                _ => {
+                    let k = name
+                        .strip_prefix("top_k_accuracy_")
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    plan.top_k.push(k);
+                    Metric::TopK(k)
+                }
+            };
+            plan.metrics.push((name.to_owned(), metric));
         }
+        plan.top_k.sort_unstable();
+        for (_, metric) in &mut plan.metrics {
+            if let Metric::TopK(k) = metric {
+                *k = plan.top_k.partition_point(|threshold| threshold < k);
+            }
+        }
+        plan
     }
 
     pub fn evaluate(
@@ -69,7 +78,7 @@ impl MinimalProbability {
         }
     }
 
-    fn evaluate_labels<P: Copy + Into<f64>>(
+    fn evaluate_labels<P: Copy + Into<f64> + PartialOrd>(
         &self,
         values: &[P],
         references: LabelSlice<'_>,
@@ -81,89 +90,122 @@ impl MinimalProbability {
         }
     }
 
-    fn evaluate_typed<P: Copy + Into<f64>, L: Copy>(
+    fn evaluate_typed<P: Copy + Into<f64> + PartialOrd, L: Copy>(
         &self,
         values: &[P],
         references: &[L],
         as_index: impl Fn(L) -> usize,
     ) -> Vec<(String, f64)> {
-        if references.is_empty() {
-            return self
-                .metrics
-                .iter()
-                .map(|(name, _)| (name.clone(), f64::NAN))
-                .collect();
-        }
-
-        let rank = !self.top_k.is_empty();
-        let calibrate = self.bins != 0;
-        let mut totals = Totals {
+        let mut batch = BatchStats {
+            count: references.len() as u64,
             log_loss: 0.0,
             brier: 0.0,
             bins: vec![Bin::default(); self.bins],
             top_hits: vec![0; self.top_k.len()],
         };
-        // Top-k with k equal to the class count is determined by the row count.
-        // Log loss needs only the reference cell in each row.
-        if self.log_loss || self.brier || rank || calibrate {
-            for (row, &label) in values.chunks_exact(self.classes).zip(references) {
-                let reference = as_index(label);
-                let actual = row[reference].into();
-                if self.log_loss {
-                    totals.log_loss -= actual.max(f64::EPSILON).ln();
-                }
-                let row_scores = match (self.brier, rank, calibrate) {
-                    (false, false, false) => continue,
-                    (true, false, false) => scan_brier(row, reference, actual),
-                    (false, true, false) => scan_rank(row, reference, actual),
-                    (false, false, true) => scan::<false, false, true, _>(row, reference, actual),
-                    (true, true, false) => scan::<true, true, false, _>(row, reference, actual),
-                    (true, false, true) => scan::<true, false, true, _>(row, reference, actual),
-                    (false, true, true) => scan::<false, true, true, _>(row, reference, actual),
-                    (true, true, true) => scan::<true, true, true, _>(row, reference, actual),
-                };
-                if self.brier {
-                    totals.brier += row_scores.brier;
-                }
-                if rank {
-                    let first_hit = self.top_k.partition_point(|&k| k <= row_scores.preceding);
-                    if let Some(hits) = totals.top_hits.get_mut(first_hit) {
-                        *hits += 1;
-                    }
-                }
-                if calibrate {
-                    let bin = &mut totals.bins[calibration_bin(row_scores.confidence, self.bins)];
-                    bin.confidence += row_scores.confidence;
-                    bin.correct += usize::from(row_scores.predicted == reference);
+        let measure_rank = self.top_k.first().is_some_and(|&k| k < self.classes);
+        let measure_calibration = self.bins != 0;
+
+        // A trusted k=K request is satisfied by the observation count.
+        // Log loss needs only the reference cell once row validation is removed.
+        if !(self.brier || measure_rank || measure_calibration) {
+            if self.log_loss {
+                for (row, &label) in values.chunks_exact(self.classes).zip(references) {
+                    let true_probability = row[as_index(label)].into();
+                    batch.log_loss += -true_probability.max(f64::EPSILON).ln();
                 }
             }
+            if let Some(hits) = batch.top_hits.first_mut() {
+                *hits = batch.count;
+            }
+            return self.scores(&batch);
         }
 
-        let mut cumulative = 0;
-        for count in &mut totals.top_hits {
-            cumulative += *count;
-            *count = cumulative;
+        // Match the production row strategy. The trusted wide rank-only path
+        // does not need the first pass when no other metric requests it.
+        let split_rank = measure_rank && self.classes >= MIN_SPLIT_RANK_CLASSES;
+        let measure_inline_rank = measure_rank && !split_rank;
+        for (row, &label) in values.chunks_exact(self.classes).zip(references) {
+            let reference = as_index(label);
+            let true_probability = row[reference].into();
+            let mut brier = 0.0;
+            let mut confidence = 0.0;
+            let mut predicted = 0;
+            let mut preceding = 0;
+
+            if self.brier || measure_calibration || measure_inline_rank {
+                for (column, &probability) in row.iter().enumerate() {
+                    let probability = probability.into();
+                    if self.brier {
+                        let residual = probability - f64::from(column == reference);
+                        brier += residual * residual;
+                    }
+                    if measure_calibration && probability >= confidence {
+                        confidence = probability;
+                        predicted = column;
+                    }
+                    if measure_inline_rank {
+                        preceding += usize::from(
+                            probability > true_probability
+                                || (probability == true_probability && column > reference),
+                        );
+                    }
+                }
+            }
+            if split_rank {
+                let (left, right) = row.split_at(reference);
+                let pivot = right[0];
+                preceding = left.iter().filter(|&&value| value > pivot).count()
+                    + right[1..].iter().filter(|&&value| value >= pivot).count();
+            }
+
+            if self.log_loss {
+                batch.log_loss += -true_probability.max(f64::EPSILON).ln();
+            }
+            if self.brier {
+                batch.brier += brier;
+            }
+            if measure_calibration {
+                let index = calibration_bin(confidence, self.bins);
+                let bin = &mut batch.bins[index];
+                bin.count += 1;
+                bin.confidence += confidence;
+                bin.correct += u64::from(predicted == reference);
+            }
+            let first_hit = self.top_k.partition_point(|&k| k <= preceding);
+            if let Some(hits) = batch.top_hits.get_mut(first_hit) {
+                *hits += 1;
+            }
         }
-        let count = references.len() as f64;
-        let ece = totals
-            .bins
-            .into_iter()
-            .map(|bin| (bin.correct as f64 - bin.confidence).abs())
-            .sum::<f64>()
-            / count;
+        self.scores(&batch)
+    }
+
+    fn scores(&self, data: &BatchStats) -> Vec<(String, f64)> {
+        let count = data.count as f64;
+        let mut prefix = 0;
+        let top_hits: Vec<u64> = data
+            .top_hits
+            .iter()
+            .map(|&hits| {
+                prefix += hits;
+                prefix
+            })
+            .collect();
+
+        let mut calibration_error = 0.0;
+        for bin in data.bins.iter().filter(|bin| bin.count != 0) {
+            calibration_error += (bin.confidence - bin.correct as f64).abs();
+        }
         self.metrics
             .iter()
             .map(|(name, metric)| {
-                let score = match metric {
-                    Metric::LogLoss => totals.log_loss / count,
-                    Metric::Brier => totals.brier / count,
-                    Metric::Ece => ece,
-                    Metric::TopK(index) => totals
-                        .top_hits
-                        .get(*index)
-                        .map_or(1.0, |&hits| hits as f64 / count),
+                let total = match metric {
+                    Metric::LogLoss => data.log_loss,
+                    Metric::Brier => data.brier,
+                    Metric::Ece => calibration_error,
+                    Metric::TopK(index) => top_hits[*index] as f64,
                 };
-                (name.clone(), score)
+                (name.clone(), total / count)
             })
             .collect()
     }
@@ -171,74 +213,17 @@ impl MinimalProbability {
 
 #[derive(Clone, Copy, Default)]
 struct Bin {
+    count: u64,
     confidence: f64,
-    correct: usize,
+    correct: u64,
 }
 
-struct Totals {
+struct BatchStats {
+    count: u64,
     log_loss: f64,
     brier: f64,
     bins: Vec<Bin>,
-    top_hits: Vec<usize>,
-}
-
-#[derive(Default)]
-struct RowScores {
-    brier: f64,
-    preceding: usize,
-    confidence: f64,
-    predicted: usize,
-}
-
-fn scan_brier<P: Copy + Into<f64>>(row: &[P], reference: usize, actual: f64) -> RowScores {
-    let (left, right) = row.split_at(reference);
-    let error = actual - 1.0;
-    let mut brier = error * error;
-    for &value in left.iter().chain(&right[1..]) {
-        let probability = value.into();
-        brier += probability * probability;
-    }
-    RowScores {
-        brier,
-        ..RowScores::default()
-    }
-}
-
-fn scan_rank<P: Copy + Into<f64>>(row: &[P], reference: usize, actual: f64) -> RowScores {
-    let (left, right) = row.split_at(reference);
-    let preceding = left.iter().filter(|&&value| value.into() > actual).count()
-        + right[1..]
-            .iter()
-            .filter(|&&value| value.into() >= actual)
-            .count();
-    RowScores {
-        preceding,
-        ..RowScores::default()
-    }
-}
-
-fn scan<const BRIER: bool, const RANK: bool, const ECE: bool, P: Copy + Into<f64>>(
-    row: &[P],
-    reference: usize,
-    actual: f64,
-) -> RowScores {
-    let mut scores = RowScores::default();
-    for (column, &value) in row.iter().enumerate() {
-        let probability = value.into();
-        if BRIER {
-            let error = probability - f64::from(column == reference);
-            scores.brier += error * error;
-        }
-        if RANK {
-            scores.preceding +=
-                usize::from(probability > actual || (probability == actual && column > reference));
-        }
-        if ECE && probability >= scores.confidence {
-            scores.confidence = probability;
-            scores.predicted = column;
-        }
-    }
-    scores
+    top_hits: Vec<u64>,
 }
 
 fn calibration_bin(confidence: f64, bins: usize) -> usize {

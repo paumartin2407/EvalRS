@@ -27,19 +27,21 @@ pub struct Plan {
 
 impl Plan {
     pub fn new(names: &[&str]) -> Self {
-        let metrics = names
-            .iter()
-            .map(|&name| match name {
-                "roc_auc" => Metric::RocAuc,
-                "average_precision" => Metric::AveragePrecision,
+        let mut plan = Self {
+            metrics: Vec::with_capacity(names.len().min(2)),
+            roc_auc: false,
+            average_precision: false,
+        };
+        for &name in names {
+            let (metric, selected) = match name {
+                "roc_auc" => (Metric::RocAuc, &mut plan.roc_auc),
+                "average_precision" => (Metric::AveragePrecision, &mut plan.average_precision),
                 _ => panic!("unrecognized ranking metric {name}"),
-            })
-            .collect();
-        Self {
-            metrics,
-            roc_auc: names.contains(&"roc_auc"),
-            average_precision: names.contains(&"average_precision"),
+            };
+            *selected = true;
+            plan.metrics.push(metric);
         }
+        plan
     }
 
     pub fn evaluate(
@@ -47,17 +49,22 @@ impl Plan {
         scores: FloatSlice<'_>,
         references: LabelSlice<'_>,
     ) -> Vec<(&'static str, f64)> {
-        let (records, positives) = match scores {
+        let (mut records, positives) = match scores {
             FloatSlice::F32(scores) => pack(scores, references),
             FloatSlice::F64(scores) => pack(scores, references),
         };
-        let length = scores.len();
+        let length = scores.len() as u64;
         let (auc, ap) = if length == 0 {
             (f64::NAN, f64::NAN)
         } else if positives == 0 || positives == length {
             (f64::NAN, f64::from(positives != 0))
         } else {
-            reduce(records, positives, self.roc_auc, self.average_precision)
+            reduce(
+                &mut records,
+                positives,
+                self.roc_auc,
+                self.average_precision,
+            )
         };
         self.metrics
             .iter()
@@ -78,10 +85,7 @@ struct Observation {
     positive: bool,
 }
 
-fn pack<S: Copy + Into<f64>>(
-    scores: &[S],
-    references: LabelSlice<'_>,
-) -> (Vec<Observation>, usize) {
+fn pack<S: Copy + Into<f64>>(scores: &[S], references: LabelSlice<'_>) -> (Vec<Observation>, u64) {
     match references {
         LabelSlice::Usize(labels) => observations(scores, labels),
         LabelSlice::I32(labels) => observations(scores, labels),
@@ -89,7 +93,7 @@ fn pack<S: Copy + Into<f64>>(
     }
 }
 
-fn observations<S, L>(scores: &[S], labels: &[L]) -> (Vec<Observation>, usize)
+fn observations<S, L>(scores: &[S], labels: &[L]) -> (Vec<Observation>, u64)
 where
     S: Copy + Into<f64>,
     L: Copy + From<u8> + PartialEq,
@@ -98,25 +102,22 @@ where
     // probe stops at the first differing label and packing runs once.
     match labels {
         [first, rest @ ..] if rest.iter().all(|label| label == first) => {
-            let positives = usize::from(*first == L::from(1u8)) * labels.len();
+            let positives = u64::from(*first == L::from(1u8)) * labels.len() as u64;
             return (Vec::new(), positives);
         }
         _ => {}
     }
 
+    let mut records = Vec::with_capacity(scores.len());
     let mut positives = 0;
-    let records = scores
-        .iter()
-        .zip(labels)
-        .map(|(&score, &label)| {
-            let positive = label == L::from(1u8);
-            positives += usize::from(positive);
-            Observation {
-                key: ascending_key(score.into()),
-                positive,
-            }
-        })
-        .collect();
+    for (&score, &label) in scores.iter().zip(labels) {
+        let positive = label == L::from(1u8);
+        records.push(Observation {
+            key: ascending_key(score.into()),
+            positive,
+        });
+        positives += u64::from(positive);
+    }
     (records, positives)
 }
 
@@ -128,46 +129,38 @@ fn ascending_key(score: f64) -> u64 {
 }
 
 fn reduce(
-    mut records: Vec<Observation>,
-    positives: usize,
+    records: &mut [Observation],
+    positives: u64,
     roc_auc: bool,
     average_precision: bool,
 ) -> (f64, f64) {
+    let negatives = records.len() as u64 - positives;
     records.sort_unstable_by_key(|row| Reverse(row.key));
-    let negatives = records.len() - positives;
-    let mut positives_seen = 0;
-    let mut observations_seen = 0;
-    let mut doubled_pairs = 0;
+    let mut positives_seen = 0u64;
+    let mut negatives_seen = 0u64;
+    let mut doubled_pairs = 0u128;
     let mut precision_sum = 0.0;
     for group in records.chunk_by(|left, right| left.key == right.key) {
-        let group_pos = group
-            .iter()
-            .map(|row| usize::from(row.positive))
-            .sum::<usize>();
-        positives_seen += group_pos;
-        observations_seen += group.len();
+        let group_positives = group.iter().map(|row| u64::from(row.positive)).sum::<u64>();
+        let group_negatives = group.len() as u64 - group_positives;
+        positives_seen += group_positives;
+        negatives_seen += group_negatives;
         if roc_auc {
-            let group_neg = group.len() - group_pos;
-            let lower_neg = negatives - (observations_seen - positives_seen);
-            doubled_pairs += (group_pos as u128) * (2 * lower_neg as u128 + group_neg as u128);
+            let lower_negatives = u128::from(negatives - negatives_seen);
+            doubled_pairs +=
+                u128::from(group_positives) * (2 * lower_negatives + u128::from(group_negatives));
         }
-        if average_precision && group_pos != 0 {
-            let precision = positives_seen as f64 / observations_seen as f64;
-            precision_sum += group_pos as f64 * precision;
+        if average_precision && group_positives != 0 {
+            let precision = positives_seen as f64 / (positives_seen + negatives_seen) as f64;
+            precision_sum += group_positives as f64 * precision;
         }
     }
-    let auc = if roc_auc {
-        let denominator = 2 * positives as u128 * negatives as u128;
-        doubled_pairs as f64 / denominator as f64
-    } else {
-        f64::NAN
-    };
-    let ap = if average_precision {
-        precision_sum / positives as f64
-    } else {
-        f64::NAN
-    };
-    (auc, ap)
+
+    let denominator = 2 * u128::from(positives) * u128::from(negatives);
+    (
+        doubled_pairs as f64 / denominator as f64,
+        precision_sum / positives as f64,
+    )
 }
 
 #[cfg(test)]

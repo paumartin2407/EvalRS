@@ -1,6 +1,6 @@
 //! Trusted single-label slices and canonical sparse multilabel rows.
 
-use std::{cmp::Ordering, collections::HashMap};
+use std::collections::HashMap;
 
 use evalrs_core::classification_stats::LabelSlice;
 
@@ -38,10 +38,10 @@ impl Selection {
         Self { ordered, mask }
     }
 
-    fn scores(&self, values: &[f64]) -> Scores {
+    fn scores(&self, score: impl Fn(usize) -> f64) -> Scores {
         self.ordered
             .iter()
-            .map(|&(index, name)| (name, values[index]))
+            .map(|&(index, name)| (name, score(index)))
             .collect()
     }
 }
@@ -92,11 +92,38 @@ impl Label for usize {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+// The one-shot class pass uses the same three u64 arrays as the core.
 struct ClassCounts {
-    prediction: usize,
-    reference: usize,
-    true_positive: usize,
+    references: Vec<u64>,
+    predictions: Vec<u64>,
+    true_positives: Vec<u64>,
+    correct: u64,
+    total: u64,
+}
+
+impl ClassCounts {
+    fn new(classes: usize, total: usize) -> Self {
+        Self {
+            references: vec![0; classes],
+            predictions: vec![0; classes],
+            true_positives: vec![0; classes],
+            correct: 0,
+            total: total as u64,
+        }
+    }
+
+    fn count<P: Label, R: Label>(&mut self, predictions: &[P], references: &[R]) {
+        for (&prediction, &reference) in predictions.iter().zip(references) {
+            let prediction = prediction.index();
+            let reference = reference.index();
+            self.predictions[prediction] += 1;
+            self.references[reference] += 1;
+            if prediction == reference {
+                self.true_positives[reference] += 1;
+                self.correct += 1;
+            }
+        }
+    }
 }
 
 impl SingleLabelPlan {
@@ -110,163 +137,195 @@ impl SingleLabelPlan {
         predictions: LabelSlice<'_>,
         references: LabelSlice<'_>,
     ) -> Scores {
-        macro_rules! with_predictions {
-            ($predictions:expr) => {
-                match references {
-                    LabelSlice::I32(references) => self.score(classes, $predictions, references),
-                    LabelSlice::I64(references) => self.score(classes, $predictions, references),
-                    LabelSlice::Usize(references) => self.score(classes, $predictions, references),
-                }
-            };
+        let total = match predictions {
+            LabelSlice::Usize(values) => values.len(),
+            LabelSlice::I32(values) => values.len(),
+            LabelSlice::I64(values) => values.len(),
+        };
+        if self.0.mask & !MATCH == 0 {
+            let correct = match_totals(predictions, references);
+            return self.scores(total as u64, correct, ClassSums::default());
+        }
+
+        let mut counts = ClassCounts::new(classes, total);
+        fn count_references<P: Label>(
+            counts: &mut ClassCounts,
+            predictions: &[P],
+            references: LabelSlice<'_>,
+        ) {
+            match references {
+                LabelSlice::Usize(references) => counts.count(predictions, references),
+                LabelSlice::I32(references) => counts.count(predictions, references),
+                LabelSlice::I64(references) => counts.count(predictions, references),
+            }
         }
         match predictions {
-            LabelSlice::I32(predictions) => with_predictions!(predictions),
-            LabelSlice::I64(predictions) => with_predictions!(predictions),
-            LabelSlice::Usize(predictions) => with_predictions!(predictions),
+            LabelSlice::Usize(predictions) => {
+                count_references(&mut counts, predictions, references)
+            }
+            LabelSlice::I32(predictions) => count_references(&mut counts, predictions, references),
+            LabelSlice::I64(predictions) => count_references(&mut counts, predictions, references),
         }
+        self.scores(
+            counts.total,
+            counts.correct,
+            ClassSums::collect(&counts, self.0.mask),
+        )
     }
 
-    fn score<P: Label, R: Label>(
-        &self,
-        classes: usize,
-        predictions: &[P],
-        references: &[R],
-    ) -> Scores {
-        let selected = self.0.mask;
-        let need = |metrics| selected & metrics != 0;
-        let mut scores = [0.0; SINGLE_NAMES.len()];
-        let samples = references.len();
-        if samples == 0 {
-            return self.0.scores(&scores);
-        }
+    fn scores(&self, total: u64, correct: u64, sums: ClassSums) -> Scores {
+        let total = total as f64;
+        let accuracy = if self.0.mask & MATCH != 0 {
+            ratio(correct as f64, total)
+        } else {
+            0.0
+        };
+        self.0.scores(|metric| match 1 << metric {
+            bit if bit & MATCH != 0 => accuracy,
+            MACRO_PRECISION => ratio(sums.precision, sums.observed as f64),
+            MACRO_RECALL => ratio(sums.recall, sums.observed as f64),
+            MACRO_F1 => ratio(sums.f1, sums.observed as f64),
+            BALANCED_ACCURACY => ratio(sums.recall, sums.reference_supported as f64),
+            WEIGHTED_PRECISION => ratio(sums.weighted_precision, total),
+            WEIGHTED_F1 => ratio(sums.weighted_f1, total),
+            MCC => ratio(
+                sums.covariance,
+                (sums.reference_variance * sums.prediction_variance).sqrt(),
+            ),
+            KAPPA => ratio(sums.covariance, sums.expected_disagreement),
+            _ => unreachable!("trusted metric selection"),
+        })
+    }
+}
 
-        let pairs = predictions.iter().zip(references);
-        if selected & !MATCH == 0 {
-            let correct: usize = pairs
-                .map(|(&prediction, &reference)| {
-                    usize::from(prediction.index() == reference.index())
-                })
-                .sum();
-            scores[0] = ratio(correct as f64, samples as f64);
-            scores[1] = scores[0];
-            return self.0.scores(&scores);
+fn match_totals(predictions: LabelSlice<'_>, references: LabelSlice<'_>) -> u64 {
+    use LabelSlice::{I32, I64, Usize};
+    match (predictions, references) {
+        (Usize(left), Usize(right)) => count_matches(left, right, |a, b| a == b),
+        (I32(left), I32(right)) => count_matches(left, right, |a, b| a == b),
+        (I64(left), I64(right)) => count_matches(left, right, |a, b| a == b),
+        (I32(signed), Usize(unsigned)) | (Usize(unsigned), I32(signed)) => {
+            count_matches(signed, unsigned, |a, b| a as u64 == b as u64)
         }
-
-        let precision = need(MACRO_PRECISION | WEIGHTED_PRECISION);
-        let recall = need(MACRO_RECALL | BALANCED_ACCURACY);
-        let f1 = need(MACRO_F1 | WEIGHTED_F1);
-        let macro_average = need(MACRO_PRECISION | MACRO_RECALL | MACRO_F1);
-        let agreement = need(MCC | KAPPA);
-        let mut correct = 0usize;
-        let mut counts = vec![ClassCounts::default(); classes];
-        for (&prediction, &reference) in pairs {
-            let (prediction, reference) = (prediction.index(), reference.index());
-            counts[reference].reference += 1;
-            if selected & !(BALANCED_ACCURACY | MATCH) != 0 {
-                counts[prediction].prediction += 1;
-            }
-            if prediction == reference {
-                if precision || recall || f1 {
-                    counts[reference].true_positive += 1;
-                }
-                if agreement || need(MATCH) {
-                    correct += 1;
-                }
-            }
+        (I64(signed), Usize(unsigned)) | (Usize(unsigned), I64(signed)) => {
+            count_matches(signed, unsigned, |a, b| a as u64 == b as u64)
         }
+        (I32(narrow), I64(wide)) | (I64(wide), I32(narrow)) => {
+            count_matches(narrow, wide, |a, b| i64::from(a) == b)
+        }
+    }
+}
 
-        let mut observed = 0;
-        let mut supported = 0;
-        let mut dot = 0u128;
-        let mut prediction_squares = 0u128;
+fn count_matches<L: Copy, R: Copy>(left: &[L], right: &[R], equal: impl Fn(L, R) -> bool) -> u64 {
+    left.iter()
+        .zip(right)
+        .map(|(&left, &right)| u64::from(equal(left, right)))
+        .sum()
+}
+
+#[derive(Default)]
+struct ClassSums {
+    observed: usize,
+    reference_supported: usize,
+    precision: f64,
+    recall: f64,
+    f1: f64,
+    weighted_precision: f64,
+    weighted_f1: f64,
+    covariance: f64,
+    reference_variance: f64,
+    prediction_variance: f64,
+    expected_disagreement: f64,
+}
+
+impl ClassSums {
+    fn collect(stats: &ClassCounts, selected: u16) -> Self {
+        let needs = |metric| selected & metric != 0;
+        let macro_precision = needs(MACRO_PRECISION);
+        let weighted_precision = needs(WEIGHTED_PRECISION);
+        let macro_recall = needs(MACRO_RECALL);
+        let balanced_accuracy = needs(BALANCED_ACCURACY);
+        let macro_f1 = needs(MACRO_F1);
+        let weighted_f1 = needs(WEIGHTED_F1);
+        let mcc = needs(MCC);
+        let kappa = needs(KAPPA);
+        let agreement = mcc || kappa;
+        let mut marginal_product = 0u128;
         let mut reference_squares = 0u128;
-        for ClassCounts {
-            prediction,
-            reference,
-            true_positive,
-        } in counts
+        let mut prediction_squares = 0u128;
+        let mut sums = Self::default();
+
+        for ((&reference, &prediction), &true_positive) in stats
+            .references
+            .iter()
+            .zip(&stats.predictions)
+            .zip(&stats.true_positives)
         {
-            if prediction == 0 && reference == 0 {
+            if reference == 0 && prediction == 0 {
                 continue;
             }
-            if macro_average {
-                observed += 1;
-            }
-            if need(BALANCED_ACCURACY) {
-                supported += usize::from(reference != 0);
-            }
-            if precision {
-                let value = ratio(true_positive as f64, prediction as f64);
-                if need(MACRO_PRECISION) {
-                    scores[2] += value;
+            sums.observed += 1;
+            sums.reference_supported += usize::from(reference > 0);
+
+            let reference_count = reference as f64;
+            let prediction_count = prediction as f64;
+            let true_positive_count = true_positive as f64;
+            if macro_precision || weighted_precision {
+                let precision = ratio(true_positive_count, prediction_count);
+                if macro_precision {
+                    sums.precision += precision;
                 }
-                if need(WEIGHTED_PRECISION) {
-                    scores[6] += value * reference as f64;
-                }
-            }
-            if recall {
-                // Both recall averages have the same numerator.
-                scores[3] += ratio(true_positive as f64, reference as f64);
-            }
-            if f1 {
-                let value = ratio(2.0 * true_positive as f64, (prediction + reference) as f64);
-                if need(MACRO_F1) {
-                    scores[4] += value;
-                }
-                if need(WEIGHTED_F1) {
-                    scores[7] += value * reference as f64;
+                if weighted_precision {
+                    sums.weighted_precision += reference_count * precision;
                 }
             }
+            if macro_recall || balanced_accuracy {
+                sums.recall += ratio(true_positive_count, reference_count);
+            }
+            if macro_f1 || weighted_f1 {
+                let f1 = ratio(
+                    2.0 * true_positive_count,
+                    prediction_count + reference_count,
+                );
+                if macro_f1 {
+                    sums.f1 += f1;
+                }
+                if weighted_f1 {
+                    sums.weighted_f1 += reference_count * f1;
+                }
+            }
+
             if agreement {
-                dot += (prediction as u128) * (reference as u128);
+                marginal_product += u128::from(reference) * u128::from(prediction);
             }
-            if need(MCC) {
-                prediction_squares += (prediction as u128) * (prediction as u128);
-                reference_squares += (reference as u128) * (reference as u128);
+            if mcc {
+                reference_squares += u128::from(reference) * u128::from(reference);
+                prediction_squares += u128::from(prediction) * u128::from(prediction);
             }
         }
 
-        if need(MATCH) {
-            scores[0] = ratio(correct as f64, samples as f64);
-            scores[1] = scores[0];
-        }
-        if need(BALANCED_ACCURACY) {
-            scores[5] = ratio(scores[3], supported as f64);
-        }
-        if need(MACRO_PRECISION) {
-            scores[2] = ratio(scores[2], observed as f64);
-        }
-        if need(MACRO_RECALL) {
-            scores[3] = ratio(scores[3], observed as f64);
-        }
-        if need(MACRO_F1) {
-            scores[4] = ratio(scores[4], observed as f64);
-        }
-        if need(WEIGHTED_PRECISION) {
-            scores[6] /= samples as f64;
-        }
-        if need(WEIGHTED_F1) {
-            scores[7] /= samples as f64;
-        }
         if agreement {
-            let squared = (samples as u128) * (samples as u128);
-            let observed_agreement = (correct as u128) * (samples as u128);
-            let magnitude = observed_agreement.abs_diff(dot) as f64;
-            let numerator = if observed_agreement >= dot {
-                magnitude
-            } else {
+            // Both margins sum to n. Each marginal sum of squares and the
+            // sum of cross-products are at most n², which fits in u128.
+            let total = u128::from(stats.total);
+            let total_squared = total * total;
+            let observed_agreement = u128::from(stats.correct) * total;
+            let magnitude = observed_agreement.abs_diff(marginal_product) as f64;
+            sums.covariance = if observed_agreement < marginal_product {
                 -magnitude
+            } else {
+                magnitude
             };
-            if need(MCC) {
-                let variance_product = ((squared - prediction_squares) as f64)
-                    * ((squared - reference_squares) as f64);
-                scores[8] = ratio(numerator, variance_product.sqrt());
+            if mcc {
+                // Convert separately so their product need not fit in u128.
+                sums.reference_variance = (total_squared - reference_squares) as f64;
+                sums.prediction_variance = (total_squared - prediction_squares) as f64;
             }
-            if need(KAPPA) {
-                scores[9] = ratio(numerator, (squared - dot) as f64);
+            if kappa {
+                sums.expected_disagreement = (total_squared - marginal_product) as f64;
             }
         }
-        self.0.scores(&scores)
+        sums
     }
 }
 
@@ -285,23 +344,128 @@ const MICRO_F1: u16 = 1 << 3;
 const SPARSE_MACRO_F1: u16 = 1 << 4;
 const SAMPLE_F1: u16 = 1 << 5;
 
+// Match the production dense/hash dispatch for a prepared one-shot batch.
+const MIN_SPARSE_CLASSES: usize = 16_384;
+const SPARSE_ENTRY_DIVISOR: usize = 32;
+
 pub struct SparseMultilabelPlan(Selection);
 
 #[derive(Clone, Copy, Default)]
-struct SparseCounts {
-    support: usize,
-    intersection: usize,
+struct LabelCounts {
+    predictions: u64,
+    references: u64,
+    intersection: u64,
 }
 
-impl SparseCounts {
-    fn add(&mut self, shared: bool) {
-        self.support += 1 + usize::from(shared);
-        self.intersection += usize::from(shared);
+impl LabelCounts {
+    fn add(&mut self, other: Self) {
+        self.predictions += other.predictions;
+        self.references += other.references;
+        self.intersection += other.intersection;
     }
 
     fn f1(self) -> f64 {
-        ratio(2.0 * self.intersection as f64, self.support as f64)
+        ratio(
+            2.0 * self.intersection as f64,
+            self.predictions as f64 + self.references as f64,
+        )
     }
+}
+
+trait ClassCounter: Clone + Default {
+    fn prediction(&mut self);
+    fn reference(&mut self, shared: u64);
+    fn f1(&self) -> f64;
+}
+
+impl ClassCounter for LabelCounts {
+    fn prediction(&mut self) {
+        self.predictions += 1;
+    }
+
+    fn reference(&mut self, shared: u64) {
+        self.references += 1;
+        self.intersection += shared;
+    }
+
+    fn f1(&self) -> f64 {
+        (*self).f1()
+    }
+}
+
+// Plans without macro F1 still need row markers, but no per-class counters.
+impl ClassCounter for () {
+    fn prediction(&mut self) {}
+    fn reference(&mut self, _: u64) {}
+    fn f1(&self) -> f64 {
+        0.0
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RowMarker(usize);
+
+impl Default for RowMarker {
+    fn default() -> Self {
+        Self(usize::MAX)
+    }
+}
+
+trait BatchClasses {
+    type Counter: ClassCounter;
+
+    fn lookup(&mut self, label: usize) -> (&mut RowMarker, &mut Self::Counter);
+    fn macro_sum(&self) -> f64;
+}
+
+struct DenseBatch<C> {
+    markers: Vec<RowMarker>,
+    counts: Vec<C>,
+}
+
+impl<C: ClassCounter> DenseBatch<C> {
+    fn new(classes: usize) -> Self {
+        Self {
+            markers: vec![RowMarker::default(); classes],
+            counts: vec![C::default(); classes],
+        }
+    }
+}
+
+impl<C: ClassCounter> BatchClasses for DenseBatch<C> {
+    type Counter = C;
+
+    fn lookup(&mut self, label: usize) -> (&mut RowMarker, &mut C) {
+        (&mut self.markers[label], &mut self.counts[label])
+    }
+
+    fn macro_sum(&self) -> f64 {
+        self.counts.iter().map(C::f1).sum()
+    }
+}
+
+impl<C: ClassCounter> BatchClasses for HashMap<usize, (RowMarker, C)> {
+    type Counter = C;
+
+    fn lookup(&mut self, label: usize) -> (&mut RowMarker, &mut C) {
+        let (marker, counts) = self.entry(label).or_default();
+        (marker, counts)
+    }
+
+    fn macro_sum(&self) -> f64 {
+        // Unvisited classes contribute zero. A one-shot call does not need
+        // production's dense destination for committing the sparse delta.
+        self.values().map(|(_, counts)| counts.f1()).sum()
+    }
+}
+
+#[derive(Default)]
+struct RowTotals {
+    counts: LabelCounts,
+    exact_matches: u64,
+    symmetric_difference: u64,
+    jaccard_sum: f64,
+    sample_f1_sum: f64,
 }
 
 impl SparseMultilabelPlan {
@@ -309,7 +473,7 @@ impl SparseMultilabelPlan {
         Self(Selection::new(names, SPARSE_NAMES))
     }
 
-    /// Each row must have sorted, unique labels and valid class IDs.
+    /// The prepared benchmark rows have sorted, unique labels and valid class IDs.
     pub fn evaluate(
         &self,
         classes: usize,
@@ -327,120 +491,90 @@ impl SparseMultilabelPlan {
                     &reference_indices[reference[0]..reference[1]],
                 )
             });
-        let samples = rows.len();
         let mask = self.0.mask;
-        let mut scores = [0.0; SPARSE_NAMES.len()];
-
+        let samples = rows.len();
         if samples == 0 {
-            return self.0.scores(&scores);
+            return self.0.scores(|_| 0.0);
         }
         if mask == SUBSET {
             let matches = rows
                 .filter(|(prediction, reference)| prediction == reference)
                 .count();
-            scores[2] = ratio(matches as f64, samples as f64);
-        } else if mask & SPARSE_MACRO_F1 == 0 {
-            scores = row_scores(rows, classes, mask, |_, _| {});
-        } else if prediction_indices.len() + reference_indices.len() < classes / 8 {
-            let mut counts = HashMap::<usize, SparseCounts>::new();
-            scores = row_scores(rows, classes, mask, |label, shared| {
-                counts.entry(label).or_default().add(shared);
-            });
-            scores[4] = counts.into_values().map(SparseCounts::f1).sum::<f64>() / classes as f64;
-        } else {
-            let mut counts = vec![SparseCounts::default(); classes];
-            scores = row_scores(rows, classes, mask, |label, shared| {
-                counts[label].add(shared)
-            });
-            scores[4] = counts.into_iter().map(SparseCounts::f1).sum::<f64>() / classes as f64;
+            return self.0.scores(|_| ratio(matches as f64, samples as f64));
         }
 
-        self.0.scores(&scores)
+        let entries = prediction_indices.len() + reference_indices.len();
+        let sparse = classes >= MIN_SPARSE_CLASSES && entries <= classes / SPARSE_ENTRY_DIVISOR;
+        match (sparse, mask & SPARSE_MACRO_F1 != 0) {
+            (false, true) => {
+                self.score_rows(classes, rows, DenseBatch::<LabelCounts>::new(classes))
+            }
+            (false, false) => self.score_rows(classes, rows, DenseBatch::<()>::new(classes)),
+            (true, true) => self.score_rows(classes, rows, HashMap::<_, (_, LabelCounts)>::new()),
+            (true, false) => self.score_rows(classes, rows, HashMap::<_, (_, ())>::new()),
+        }
     }
-}
 
-fn row_scores<'a>(
-    rows: impl ExactSizeIterator<Item = (&'a [usize], &'a [usize])>,
-    classes: usize,
-    mask: u16,
-    mut count: impl FnMut(usize, bool),
-) -> [f64; SPARSE_NAMES.len()] {
-    let samples = rows.len() as f64;
-    let global_overlap = mask & (HAMMING | MICRO_F1) != 0;
-    let mut total_support = 0;
-    let mut total_shared = 0;
-    let mut exact_matches = 0;
-    let mut jaccard_sum = 0.0;
-    let mut sample_f1_sum = 0.0;
-    for (prediction, reference) in rows {
-        let shared = intersect(prediction, reference, &mut count);
-        let support = prediction.len() + reference.len();
-        if global_overlap {
-            total_shared += shared;
-            total_support += support;
-        }
-        if mask & SUBSET != 0 {
-            exact_matches += usize::from(support == 2 * shared);
-        }
-        if mask & JACCARD != 0 {
-            jaccard_sum += ratio(shared as f64, (support - shared) as f64);
-        }
-        if mask & SAMPLE_F1 != 0 {
-            sample_f1_sum += ratio(2.0 * shared as f64, support as f64);
-        }
-    }
-    let mut result = [0.0; SPARSE_NAMES.len()];
-    if mask & HAMMING != 0 {
-        result[0] = ratio(
-            (total_support - 2 * total_shared) as f64,
-            samples * classes as f64,
-        );
-    }
-    if mask & JACCARD != 0 {
-        result[1] = ratio(jaccard_sum, samples);
-    }
-    if mask & SUBSET != 0 {
-        result[2] = ratio(exact_matches as f64, samples);
-    }
-    if mask & MICRO_F1 != 0 {
-        result[3] = ratio(2.0 * total_shared as f64, total_support as f64);
-    }
-    if mask & SAMPLE_F1 != 0 {
-        result[5] = ratio(sample_f1_sum, samples);
-    }
-    result
-}
+    fn score_rows<'a>(
+        &self,
+        classes: usize,
+        rows: impl ExactSizeIterator<Item = (&'a [usize], &'a [usize])>,
+        mut batch: impl BatchClasses,
+    ) -> Scores {
+        let mask = self.0.mask;
+        let samples = rows.len() as f64;
+        let classes = classes as f64;
+        let mut totals = RowTotals::default();
+        for (row, (predictions, references)) in rows.enumerate() {
+            for &label in predictions {
+                let (marker, counts) = batch.lookup(label);
+                marker.0 = row;
+                counts.prediction();
+            }
+            let mut intersection = 0;
+            for &label in references {
+                let (marker, counts) = batch.lookup(label);
+                let shared = u64::from(marker.0 == row);
+                counts.reference(shared);
+                intersection += shared;
+            }
 
-fn intersect(
-    mut predictions: &[usize],
-    mut references: &[usize],
-    count: &mut impl FnMut(usize, bool),
-) -> usize {
-    let mut shared = 0;
-    while let ([prediction, next_predictions @ ..], [reference, next_references @ ..]) =
-        (predictions, references)
-    {
-        match prediction.cmp(reference) {
-            Ordering::Less => {
-                count(*prediction, false);
-                predictions = next_predictions;
+            let counts = LabelCounts {
+                predictions: predictions.len() as u64,
+                references: references.len() as u64,
+                intersection,
+            };
+            if mask & MICRO_F1 != 0 {
+                totals.counts.add(counts);
             }
-            Ordering::Greater => {
-                count(*reference, false);
-                references = next_references;
+            if mask & (HAMMING | SUBSET) != 0 {
+                let difference =
+                    (counts.predictions - intersection) + (counts.references - intersection);
+                if mask & HAMMING != 0 {
+                    totals.symmetric_difference += difference;
+                }
+                if mask & SUBSET != 0 {
+                    totals.exact_matches += u64::from(difference == 0);
+                }
             }
-            Ordering::Equal => {
-                count(*prediction, true);
-                shared += 1;
-                predictions = next_predictions;
-                references = next_references;
+            if mask & JACCARD != 0 {
+                let union = counts.predictions as f64 + (counts.references - intersection) as f64;
+                totals.jaccard_sum += ratio(intersection as f64, union);
+            }
+            if mask & SAMPLE_F1 != 0 {
+                totals.sample_f1_sum += counts.f1();
             }
         }
+        self.0.scores(|metric| match 1 << metric {
+            HAMMING => ratio(totals.symmetric_difference as f64, samples * classes),
+            JACCARD => ratio(totals.jaccard_sum, samples),
+            SUBSET => ratio(totals.exact_matches as f64, samples),
+            MICRO_F1 => totals.counts.f1(),
+            SPARSE_MACRO_F1 => batch.macro_sum() / classes,
+            SAMPLE_F1 => ratio(totals.sample_f1_sum, samples),
+            _ => unreachable!("trusted metric selection"),
+        })
     }
-    for &label in predictions.iter().chain(references) {
-        count(label, false);
-    }
-    shared
 }
 
 #[cfg(test)]
@@ -483,6 +617,39 @@ mod tests {
                     SingleLabelPlan::new(requested).evaluate(6, pred, reference),
                     expected,
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn match_only_agrees_across_all_width_pairs_and_request_orders() {
+        let predictions = [0, 3, 5, 1, 0, 6, 3];
+        let references = [6, 3, 3, 1, 0, 2, 0];
+        let p32 = predictions.map(|value| value as i32);
+        let y32 = references.map(|value| value as i32);
+        let p64 = predictions.map(|value| value as i64);
+        let y64 = references.map(|value| value as i64);
+        for p in [
+            LabelSlice::Usize(&predictions),
+            LabelSlice::I32(&p32),
+            LabelSlice::I64(&p64),
+        ] {
+            for y in [
+                LabelSlice::Usize(&references),
+                LabelSlice::I32(&y32),
+                LabelSlice::I64(&y64),
+            ] {
+                for request in [
+                    &["accuracy"][..],
+                    &["recall_weighted"][..],
+                    &["recall_weighted", "accuracy"][..],
+                ] {
+                    let expected = ClassificationPlan::new(request)
+                        .unwrap()
+                        .evaluate_labels(7, p, y)
+                        .unwrap();
+                    assert_scores(SingleLabelPlan::new(request).evaluate(7, p, y), expected);
+                }
             }
         }
     }
