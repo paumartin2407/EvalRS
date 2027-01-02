@@ -65,7 +65,7 @@ impl Extras {
     }
 }
 
-fn percentage(absolute_residual: f64, reference: f64) -> f64 {
+pub(super) fn percentage(absolute_residual: f64, reference: f64) -> f64 {
     absolute_residual / reference.abs().max(f64::EPSILON)
 }
 

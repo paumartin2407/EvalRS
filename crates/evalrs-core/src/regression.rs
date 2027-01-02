@@ -7,6 +7,7 @@ use crate::float_input::FloatSlice;
 mod expanded;
 mod pearson;
 mod percentage;
+mod unweighted;
 
 use expanded::ExpandedStats;
 use percentage::ExpansionNeeds;
@@ -178,6 +179,9 @@ impl RegressionPlan {
         predictions: FloatSlice<'_>,
         references: FloatSlice<'_>,
     ) -> Result<Vec<(&'static str, f64)>, RegressionError> {
+        if let Some(kernel) = unweighted::ErrorKernel::for_metrics(self.selected) {
+            return kernel.evaluate(self, predictions, references);
+        }
         if self.selected & EXTENDED_METRICS != 0 {
             return self.evaluate_expanded(predictions, references, None);
         }
