@@ -502,8 +502,36 @@ impl RegressionStats {
         references: &[R],
         needs: Needs,
     ) -> Result<Self, RegressionError> {
-        if needs == Needs::ALL && predictions.len() >= MOMENT_BLOCK_SIZE {
-            return Self::collect_blocked(predictions, references);
+        if predictions.len() >= MOMENT_BLOCK_SIZE {
+            if needs == Needs::ALL {
+                return Self::collect_blocked::<true, true, true, _, _>(
+                    predictions,
+                    references,
+                    needs,
+                );
+            }
+            if needs.reference_moment && !needs.absolute && !needs.signed {
+                return match (needs.squared, needs.residual_moment) {
+                    (true, false) => Self::collect_blocked::<false, true, false, _, _>(
+                        predictions,
+                        references,
+                        needs,
+                    ),
+                    (false, true) => Self::collect_blocked::<false, false, true, _, _>(
+                        predictions,
+                        references,
+                        needs,
+                    ),
+                    (true, true) => Self::collect_blocked::<false, true, true, _, _>(
+                        predictions,
+                        references,
+                        needs,
+                    ),
+                    (false, false) => {
+                        unreachable!("a legacy reference moment needs R² or explained variance")
+                    }
+                };
+            }
         }
         Self::collect(predictions, references, needs)
     }
@@ -545,11 +573,18 @@ impl RegressionStats {
             && safe(self.residual.squared.total(), self.residual.varied)
     }
 
-    // Keep block scratch storage off the small-batch and partial-plan paths.
+    // Keep block scratch storage off the scalar paths.
     #[inline(never)]
-    fn collect_blocked<P: Copy + Into<f64>, R: Copy + Into<f64>>(
+    fn collect_blocked<
+        const ALL: bool,
+        const SQUARED: bool,
+        const RESIDUAL: bool,
+        P: Copy + Into<f64>,
+        R: Copy + Into<f64>,
+    >(
         predictions: &[P],
         references: &[R],
+        needs: Needs,
     ) -> Result<Self, RegressionError> {
         let mut batch = Self::default();
         for (block, (p, r)) in predictions
@@ -557,28 +592,42 @@ impl RegressionStats {
             .zip(references.chunks(MOMENT_BLOCK_SIZE))
             .enumerate()
         {
-            let (reference, residual) = batch.block_moments(p, r, block * MOMENT_BLOCK_SIZE)?;
+            let (reference, residual) = batch.block_moments::<ALL, SQUARED, RESIDUAL, _, _>(
+                p,
+                r,
+                block * MOMENT_BLOCK_SIZE,
+            )?;
             let previous = batch.count;
             let block_count = p.len() as u64;
             // The caller checked the count of the complete batch.
             batch.count += block_count;
             if previous == 0 {
                 batch.reference = reference;
-                batch.residual = residual;
+                if RESIDUAL {
+                    batch.residual = residual;
+                }
             } else {
                 let share = block_count as f64 / batch.count as f64;
                 let pair_weight = previous as f64 * share;
                 batch.reference.merge(reference, share, pair_weight);
-                batch.residual.merge(residual, share, pair_weight);
+                if RESIDUAL {
+                    batch.residual.merge(residual, share, pair_weight);
+                }
             }
         }
         if !batch.moments_within_blocked_range() || batch.check().is_err() {
-            return Self::collect(predictions, references, Needs::ALL);
+            return Self::collect(predictions, references, needs);
         }
         Ok(batch)
     }
 
-    fn block_moments<P: Copy + Into<f64>, R: Copy + Into<f64>>(
+    fn block_moments<
+        const ALL: bool,
+        const SQUARED: bool,
+        const RESIDUAL: bool,
+        P: Copy + Into<f64>,
+        R: Copy + Into<f64>,
+    >(
         &mut self,
         predictions: &[P],
         references: &[R],
@@ -587,8 +636,11 @@ impl RegressionStats {
         // Anchor before computing the two-pass mean and centered sum of
         // squares so large common offsets never enter the reduction.
         let reference_anchor = references[0].into();
-        let residual_anchor =
-            Self::checked_residual(predictions[0].into(), reference_anchor, base)?;
+        let residual_anchor = if RESIDUAL {
+            Self::checked_residual(predictions[0].into(), reference_anchor, base)?
+        } else {
+            0.0
+        };
         let mut reference_shifted = [0.0; MOMENT_BLOCK_SIZE];
         let mut residual_shifted = [0.0; MOMENT_BLOCK_SIZE];
         let mut reference_varied = false;
@@ -605,16 +657,22 @@ impl RegressionStats {
             let residual = Self::checked_residual(prediction.into(), reference, base + index)?;
             // Keep the compensated error sums in observation order across
             // blocks, especially the signed sum under severe cancellation.
-            self.absolute.add(residual.abs());
-            self.signed.add(residual);
-            self.squared.add(residual * residual);
-            self.nonzero_residual |= residual != 0.0;
+            if ALL {
+                self.absolute.add(residual.abs());
+                self.signed.add(residual);
+            }
+            if SQUARED {
+                self.squared.add(residual * residual);
+                self.nonzero_residual |= residual != 0.0;
+            }
             *shifted_y = reference - reference_anchor;
-            *shifted_e = residual - residual_anchor;
             reference_sum += *shifted_y;
-            residual_sum += *shifted_e;
             reference_varied |= *shifted_y != 0.0;
-            residual_varied |= *shifted_e != 0.0;
+            if RESIDUAL {
+                *shifted_e = residual - residual_anchor;
+                residual_sum += *shifted_e;
+                residual_varied |= *shifted_e != 0.0;
+            }
         }
         let n = predictions.len();
         let reciprocal = 1.0 / n as f64;
@@ -624,9 +682,11 @@ impl RegressionStats {
         let mut residual_squares = 0.0;
         for (&y, &e) in reference_shifted[..n].iter().zip(&residual_shifted[..n]) {
             let y = y - reference_offset;
-            let e = e - residual_offset;
             reference_squares += y * y;
-            residual_squares += e * e;
+            if RESIDUAL {
+                let e = e - residual_offset;
+                residual_squares += e * e;
+            }
         }
         let reference = CentralMoment {
             anchor: reference_anchor,
@@ -1010,6 +1070,60 @@ mod tests {
             .evaluate(F64(&[0.0, 1e-200]), F64(&[0.0, 1e-200]))
             .unwrap();
         scores_close(&scores, &[1.0; 2]);
+    }
+
+    #[test]
+    fn partial_blocks_match_scalar_moments_at_dispatch_boundaries() {
+        for size in [255, 256, 257, 513] {
+            let references: Vec<_> = (0..size)
+                .map(|index| 2.0_f64.powi(40) + f64::from(index % 17 - 8) * 0.125)
+                .collect();
+            let predictions: Vec<_> = references
+                .iter()
+                .enumerate()
+                .map(|(index, y)| y + (index % 7) as f64 * 0.015625)
+                .collect();
+            for metrics in [
+                &["r2"][..],
+                &["explained_variance"],
+                &["explained_variance", "r2"],
+            ] {
+                let plan = RegressionPlan::new(metrics).unwrap();
+                let needs = Needs::from_metrics(plan.selected);
+                let mut scalar =
+                    RegressionStats::collect(&predictions, &references, needs).unwrap();
+                scalar.count = size as u64;
+                let scalar = plan.compute(&scalar);
+                let blocked = plan.evaluate(F64(&predictions), F64(&references)).unwrap();
+                for ((name, value), (expected_name, expected)) in blocked.iter().zip(scalar) {
+                    assert_eq!(*name, expected_name);
+                    assert!(
+                        (value - expected).abs() <= 2e-14,
+                        "{size} {name}: {value} vs {expected}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn partial_blocks_replay_scalar_near_range_limits() {
+        let plan = RegressionPlan::new(&["r2", "explained_variance"]).unwrap();
+        let needs = Needs::from_metrics(plan.selected);
+        let references = [1e-160, -1e-160].repeat(MOMENT_BLOCK_SIZE);
+        let predictions = vec![0.0; references.len()];
+        let ready = plan.evaluate(F64(&predictions), F64(&references)).unwrap();
+        let mut scalar = RegressionStats::collect(&predictions, &references, needs).unwrap();
+        scalar.count = references.len() as u64;
+        let scalar = plan.compute(&scalar);
+        assert_eq!(ready, scalar);
+        let references = [f64::MAX * 0.25, -f64::MAX * 0.25].repeat(MOMENT_BLOCK_SIZE);
+        assert_eq!(
+            plan.evaluate(F64(&references), F64(&references)),
+            Err(RegressionError::StatisticOverflow(
+                "reference central moment"
+            ))
+        );
     }
 
     #[test]

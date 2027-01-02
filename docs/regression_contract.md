@@ -94,10 +94,12 @@ Extended values are unavailable when scoring that legacy type directly.
 The legacy unweighted accumulator uses a checked `u64` count, compensated
 absolute, squared and signed sums, and anchored reference and residual
 moments. Centering first on an observed anchor keeps the mean offset small
-with large common offsets. Its optimized full-statistics batches can use
-256-observation two-pass blocks, with an observation-order Welford fallback
-on smaller batches, partial plans and boundary-scale inputs. Compensated
-error sums follow observation order within a batch.
+with large common offsets. Full-statistics batches and selected R² and
+explained-variance plans use 256-observation two-pass blocks for large
+batches. Smaller batches, other partial moment plans and boundary-scale
+inputs use the observation-order Welford path. Narrow one-shot error
+requests use dedicated reductions. Compensated error sums follow
+observation order within a batch.
 
 Extended plans share the same residual and absolute residual across relevant
 metrics. MSE, RMSE and R² share squared error. R², explained variance and
